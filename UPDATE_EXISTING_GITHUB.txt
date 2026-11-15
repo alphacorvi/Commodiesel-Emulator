@@ -1,0 +1,23 @@
+UPDATING AN EXISTING GITHUB COMM O DIESEL REPOSITORY
+================================================
+
+If you ALREADY uploaded the earlier GitHub-ready Commodiesel package:
+1. Open your existing GitHub repository.
+2. Open the src folder, then open main.cpp.
+3. Click the pencil (Edit) button and replace its contents with the latest
+   main.cpp from this archive's src folder; commit the change.
+4. Repeat with src/bindings.cpp.
+5. Optional: update README.md and any other project documentation.
+6. GitHub Actions should attempt a fresh build after you commit.
+
+If this is your FIRST upload instead:
+- Follow GITHUB_UPLOAD_GUIDE.txt and upload the extracted contents of
+  this archive, not the ZIP file itself, into a new GitHub repository.
+
+WHAT CHANGED
+- src/main.cpp: resolution-aware SDL window sizes for up to 100x82
+- src/bindings.cpp: sprite clipping to the centered framebuffer
+- Other original source files and build scripts are unchanged.
+- Default fs/.shellrc is still 100x82. Set RESOLUTION 100x40 for that mode.
+
+This project includes source code, not a compiled Windows EXE.

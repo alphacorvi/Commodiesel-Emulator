@@ -1,0 +1,30 @@
+HOW TO POST COMM O DIESEL ON GITHUB (NO GIT COMMANDS)
+====================================================
+
+1. Go to https://github.com/new and sign in.
+2. For Repository name, enter: commodiesel
+3. Add a description, such as: "SDL3 and Luau Commodiesel-style emulator."
+4. Select Public so people can see it. Leave the README, .gitignore, and license
+   setup choices blank; this package already includes the README and .gitignore.
+5. Click Create repository.
+6. On your PC, EXTRACT the Commodiesel-GitHub-Ready.zip archive.
+   DO NOT upload the .zip as the only file in the repo: that hides the source.
+7. Open the unzipped Commodiesel-GitHub-Ready folder. Select ALL of the items
+   INSIDE it: src, fs, runtime, .github, CMakeLists.txt, README.md, etc.
+8. On your new GitHub repo, choose "uploading an existing file", or
+   "Add file" -> "Upload files", then drag these selected items to the browser.
+   Keep the folder structure; especially src/ and .github/workflows/.
+9. Enter a commit message, e.g. "Initial Commodiesel emulator source".
+10. Click "Commit changes" (or "Propose changes", if shown).
+11. Click Actions -> Build Windows. After a successful green build, click
+    the run and download the Commodiesel-Windows-x64 artifact.
+12. For a regular downloadable release, click Releases -> Create a new release,
+    enter a tag like v0.1.0, and attach the built Windows ZIP.
+
+IMPORTANT:
+- A ZIP uploaded as ONE GitHub repository file does NOT automatically become a
+  source repository or start CMake builds. Upload the EXTRACTED contents.
+- The package contains source code and an SDL3 runtime DLL, but no compiled
+  commodiesel.exe. The GitHub Actions workflow will try to build an .exe.
+- Add a project license before inviting others to modify and redistribute it.
+- The first build needs an internet connection to download SDL3 and Luau.
