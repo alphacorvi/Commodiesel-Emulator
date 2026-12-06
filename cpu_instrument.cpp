@@ -101,9 +101,19 @@ std::string InstrumentCommodieselCycles(const std::string& source) {
               [](const ChargeVisitor::Injection& a, const ChargeVisitor::Injection& b) {
                   return a.at > b.at;
               });
-    std::string output = source;
-    for (const auto& injection : visitor.injections) {
-        output.insert(injection.at, injection.text);
+    // Append source spans once instead of repeatedly shifting megabytes of
+    // asset data for each inserted checkpoint. Reverse traversal preserves
+    // the old insertion ordering, including coincident source positions.
+    std::size_t extra = 0;
+    for (const auto& injection : visitor.injections) extra += injection.text.size();
+    std::string output;
+    output.reserve(source.size() + extra);
+    std::size_t cursor = 0;
+    for (auto it = visitor.injections.rbegin(); it != visitor.injections.rend(); ++it) {
+        output.append(source, cursor, it->at - cursor);
+        output.append(it->text);
+        cursor = it->at;
     }
+    output.append(source, cursor, source.size() - cursor);
     return output;
 }

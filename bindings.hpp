@@ -95,11 +95,13 @@ struct AudioState {
 struct ControlCallback {
     int port;
     int ref;  // Lua registry reference
+    std::uint64_t id;
 };
 
 struct GPIOCallback {
     int port;
     int ref;
+    std::uint64_t id;
 };
 
 struct Task {
@@ -109,6 +111,8 @@ struct Task {
     bool waiting{false};
     Uint64 wait_until{0};
     int resume_args{0};  // argument count used for the next lua_resume call
+    std::uint64_t id{0};
+    std::uint64_t connection_id{0}; // nonzero for event callbacks
 };
 
 struct Runtime {
@@ -124,6 +128,8 @@ struct Runtime {
     bool unlimited_vram{false};
     int max_task_threads{8};   // includes the main program thread
     bool fullspeed_functions{false}; // bypass instrumented CPU-cycle throttling only
+    bool hostfast{false}; // optional PC mode: not hardware timing
+    Uint64 slice_budget_ns{8000000ULL};
     int turbo{20};              // cycles available per ~60 Hz frame (1..60)
     int cycles_left{20};        // shared across all program tasks
     std::uint64_t frame_index{0};
@@ -163,6 +169,9 @@ struct Runtime {
 
     // Task scheduler
     std::vector<Task> tasks;
+    std::uint64_t next_task_id{2}; // 1 is reserved for the main coroutine
+    std::uint64_t last_scheduled_id{0};
+    std::uint64_t next_connection_id{1};
 
     // Lua main state
     lua_State* L{nullptr};
