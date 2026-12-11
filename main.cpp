@@ -5,7 +5,6 @@
 
 #include <SDL3/SDL.h>
 #include <atomic>
-#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -23,19 +22,19 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-#ifdef __linux__
-#include <unistd.h>
-#include <spawn.h>
-#include <sys/stat.h>
-extern char** environ;
-#endif
 
 #include "Luau/Compiler.h"
 
 static void PrintLuaError(lua_State* thread, std::string_view fallback) {
-    // Do not call a user-defined __tostring on an errored coroutine.
-    const char* message = lua_tostring(thread, -1);
-    std::cerr << (message ? std::string_view(message) : fallback) << '\n';
+    size_t length = 0;
+    const char* message = luaL_tolstring(thread, -1, &length);
+    if (message) {
+        std::cerr.write(message, static_cast<std::streamsize>(length));
+        std::cerr << '\n';
+    } else {
+        std::cerr << fallback << '\n';
+    }
+    lua_pop(thread, 1);
 
     const char* trace = lua_debugtrace(thread);
     if (trace && *trace) {
@@ -178,7 +177,6 @@ struct ShellResolution {
     int width = 100;
     int height = 82;
     bool fullspeed = false;
-    bool hostfast = false;
     bool unlimited_vram = false;
     std::size_t vram_kb = 16;
 };
@@ -187,7 +185,7 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
     const auto config = fsRoot / ".shellrc";
     if (!std::filesystem::exists(config)) {
         std::ofstream out(config);
-        if (out) out << "# Commodiesel shell configuration\nset RESOLUTION 100x82\nset FULLSPEED off\nset HOSTFAST off\nset VRAM 16KB\n";
+        if (out) out << "# Commodiesel shell configuration\nset RESOLUTION 100x82\nset FULLSPEED off\nset VRAM 16KB\n";
     }
     ShellResolution resolution;
     std::ifstream in(config);
@@ -203,12 +201,6 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
             if (value == "1" || value == "on" || value == "true") resolution.fullspeed = true;
             else if (value == "0" || value == "off" || value == "false") resolution.fullspeed = false;
             else std::cerr << "Ignoring invalid .shellrc FULLSPEED: " << value << '\n';
-            continue;
-        }
-        if (key == "HOSTFAST") {
-            if (value == "1" || value == "on" || value == "true") resolution.hostfast = true;
-            else if (value == "0" || value == "off" || value == "false") resolution.hostfast = false;
-            else std::cerr << "Ignoring invalid .shellrc HOSTFAST: " << value << '\n';
             continue;
         }
         if (key == "VRAM") {
@@ -287,9 +279,6 @@ static void ResetRuntime(Runtime& rt) {
     rt.control_start[0] = rt.control_start[1] = false;
     rt.control_select[0] = rt.control_select[1] = false;
     rt.tasks.clear();
-    rt.next_task_id = 2;
-    rt.last_scheduled_id = 0;
-    rt.next_connection_id = 1;
     LockRuntimeAudio(rt);
     rt.audio = AudioState{};
     UnlockRuntimeAudio(rt);
@@ -302,7 +291,8 @@ static void ResetRuntime(Runtime& rt) {
 
     rt.extra_vram_bytes = 0;
     rt.max_task_threads = 8;
-    rt.cycles_left = rt.turbo; // preserve shell-selected turbo across runs
+    // Keep the shell/user-selected turbo across program changes.
+    rt.cycles_left = rt.turbo;
     rt.frame_index = 0;
     rt.frame_start_ns = SDL_GetTicksNS();
     rt.upload_pixels_left = 0;
@@ -441,73 +431,6 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
     return true;
 }
 
-// One shared budget and a round-robin cursor, including the main script.
-// Snapshot IDs (not vector references) because resumed code can spawn tasks.
-static void RunScheduledFrame(Runtime& rt) {
-    if (!rt.L) return;
-    auto cleanup = [&] {
-        for (auto it = rt.tasks.begin(); it != rt.tasks.end();) {
-            if (it->cancelled) { lua_unref(rt.L, it->ref); it = rt.tasks.erase(it); }
-            else ++it;
-        }
-    };
-    cleanup();
-    std::vector<std::uint64_t> ready;
-    const auto now = SDL_GetTicks();
-    if (rt.script_thread && (!rt.script_waiting || now >= rt.script_wait_until)) ready.push_back(1);
-    for (const auto& t : rt.tasks) {
-        if (t.waiting && now < t.wait_until) continue;
-        // Preserve delivery order for each connection, even if it yields.
-        if (t.connection_id != 0 && std::any_of(rt.tasks.begin(), rt.tasks.end(), [&](const Task& earlier) {
-            return !earlier.cancelled && earlier.id < t.id && earlier.connection_id == t.connection_id;
-        })) continue;
-        ready.push_back(t.id);
-    }
-    std::sort(ready.begin(), ready.end());
-    std::rotate(ready.begin(), std::upper_bound(ready.begin(), ready.end(), rt.last_scheduled_id), ready.end());
-    for (const auto id : ready) {
-        if (rt.stop_script_requested) break;
-        if (SDL_GetTicksNS() - rt.frame_start_ns >= rt.slice_budget_ns ||
-            (!rt.fullspeed_functions && rt.cycles_left <= 0)) break;
-        if (id == 1) {
-            rt.script_waiting = false;
-            rt.last_scheduled_id = id;
-            const int status = lua_resume(rt.script_thread, nullptr, 0);
-            if (status == LUA_OK) {
-                lua_unref(rt.L, rt.script_thread_ref);
-                rt.script_thread_ref = LUA_NOREF;
-                rt.script_thread = nullptr;
-                rt.script_wait_until = 0;
-                rt.script_waiting = false;
-            } else if (status != LUA_YIELD) {
-                PrintLuaError(rt.script_thread, "script runtime error (non-string)");
-                StopActiveScript(rt);
-                return;
-            }
-            continue;
-        }
-        auto find = [&] { return std::find_if(rt.tasks.begin(), rt.tasks.end(), [&](const Task& t) { return t.id == id; }); };
-        auto it = find();
-        if (it == rt.tasks.end() || it->cancelled) continue;
-        auto* thread = it->thread;
-        const int nargs = it->resume_args;
-        it->resume_args = 0;
-        it->waiting = false;
-        rt.last_scheduled_id = id;
-        const int status = lua_resume(thread, nullptr, nargs);
-        // A spawn can reallocate tasks, so reacquire the iterator.
-        it = find();
-        if (status == LUA_OK) {
-            if (it != rt.tasks.end()) it->cancelled = true;
-        } else if (status != LUA_YIELD) {
-            PrintLuaError(thread, "task/event runtime error (non-string)");
-            StopActiveScript(rt);
-            return;
-        }
-    }
-    cleanup();
-}
-
 static void ShellLoop(Runtime& rt) {
     struct InputState {
         std::queue<std::string> cmdQueue;
@@ -526,15 +449,11 @@ static void ShellLoop(Runtime& rt) {
     // and does not slow Lua scheduling or depend on FULLSPEED.
     const Uint64 framebufferPixels = static_cast<Uint64>(rt.fb_width) * static_cast<Uint64>(rt.fb_height);
     const Uint64 resolutionSteps = (framebufferPixels + 2047ULL) / 2048ULL;
-    const Uint64 renderSteps = rt.hostfast ? 1ULL : std::max<Uint64>(1ULL, resolutionSteps);
-    const Uint64 renderTickCounts = tickCounts * renderSteps;
+    const Uint64 renderTickCounts = tickCounts * (resolutionSteps > 0 ? resolutionSteps : 1ULL);
     Uint64 nextRender = nextTick;
-    std::cout << "display FPS cap: " << (60.0 / static_cast<double>(renderSteps))
+    std::cout << "display FPS cap: " << (60.0 / static_cast<double>(resolutionSteps > 0 ? resolutionSteps : 1ULL))
               << " (" << rt.fb_width << "x" << rt.fb_height << ")"
-              << "; function fullspeed: " << (rt.fullspeed_functions ? "on" : "off")
-              << "; CPU slice: " << rt.slice_budget_ns / 1000000ULL << " ms"
-              << "; HOSTFAST: " << (rt.hostfast ? "on" : "off")
-              << "; texture budget: " << (rt.hostfast ? "unlimited" : "2048 pixels/tick") << '\n';
+              << "; function fullspeed: " << (rt.fullspeed_functions ? "on" : "off") << '\n';
     const bool autoExitOnStdinClose = ReadEnvironmentVariable("AUTO_EXIT_ON_STDIN_CLOSE").has_value();
 
     // Optional one-shot auto-run via environment variable RUN_SCRIPT (value = filename plus optional args)
@@ -618,8 +537,97 @@ static void ShellLoop(Runtime& rt) {
             // also continue running any active script coroutine
         }
 
-        RunScheduledFrame(rt);
-        if (rt.stop_script_requested && rt.L) StopActiveScript(rt, rt.stop_script_message);
+        // Resume active script coroutine each tick
+        if (rt.L && rt.script_thread) {
+            if (!rt.script_waiting || SDL_GetTicks() >= rt.script_wait_until) {
+                rt.script_waiting = false;
+                int status = lua_resume(rt.script_thread, nullptr, 0);
+                if (status == LUA_OK) {
+                    // Keep runtime loaded until explicit `stop`.
+                    if (rt.script_thread_ref != LUA_NOREF) lua_unref(rt.L, rt.script_thread_ref);
+                    rt.script_thread_ref = LUA_NOREF;
+                    rt.script_thread = nullptr;
+                    rt.script_waiting = false;
+                    rt.script_wait_until = 0;
+                } else if (status != LUA_YIELD) {
+                    PrintLuaError(rt.script_thread, "script runtime error (non-string)");
+                    StopActiveScript(rt);
+                }
+            }
+        }
+
+        if (rt.stop_script_requested && rt.L) {
+            StopActiveScript(rt, rt.stop_script_message);
+        }
+
+        // Run any task.spawn coroutines (lightweight scheduler)
+        if (rt.L && !rt.tasks.empty()) {
+            // Index-based iteration avoids iterator invalidation when tasks spawn/cancel tasks during resume.
+            std::size_t i = 0;
+            while (i < rt.tasks.size()) {
+                if (rt.tasks[i].cancelled) {
+                    lua_unref(rt.L, rt.tasks[i].ref);
+                    rt.tasks.erase(rt.tasks.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                if (rt.tasks[i].waiting) {
+                    if (SDL_GetTicks() >= rt.tasks[i].wait_until) {
+                        rt.tasks[i].waiting = false;
+                    } else {
+                        ++i;
+                        continue;
+                    }
+                }
+
+                lua_State* thr = rt.tasks[i].thread;
+                int nargs = rt.tasks[i].resume_args;
+                rt.tasks[i].resume_args = 0;
+                int status = lua_resume(thr, nullptr, nargs);
+                if (status == LUA_OK) {
+                    lua_unref(rt.L, rt.tasks[i].ref);
+                    rt.tasks.erase(rt.tasks.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                if (status == LUA_YIELD) {
+                    if (lua_gettop(thr) >= 1 && lua_isnumber(thr, -1)) {
+                        // task.wait()/wait() yields delay seconds from task coroutines.
+                        // Honor that delay so scripts run at intended speed.
+                        double seconds = lua_tonumber(thr, -1);
+                        lua_pop(thr, 1);
+                        if (seconds > 0.0) {
+                            Uint32 delayMs = static_cast<Uint32>(std::ceil(seconds * 1000.0));
+                            if (delayMs < 1) delayMs = 1;
+                            rt.tasks[i].waiting = true;
+                            rt.tasks[i].wait_until = SDL_GetTicks() + delayMs;
+                        }
+                    }
+                    ++i;
+                    continue;
+                }
+
+                const char* err = lua_tostring(thr, -1);
+                if (!rt.stop_script_requested) {
+                    rt.stop_script_requested = true;
+                    if (err) {
+                        rt.stop_script_message = err;
+                    } else {
+                        size_t len = 0;
+                        const char* msg = luaL_tolstring(thr, -1, &len);
+                        if (msg) {
+                            rt.stop_script_message.assign(msg, len);
+                            lua_pop(thr, 1);
+                        } else {
+                            rt.stop_script_message = "task runtime error (non-string)";
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        if (rt.stop_script_requested && rt.L) {
+            StopActiveScript(rt, rt.stop_script_message);
+        }
 
         // No command to process this tick; keep rendering and continue
         if (line.empty()) continue;
@@ -868,76 +876,9 @@ static void ShellLoop(Runtime& rt) {
     }
 }
 
-#ifdef __linux__
-static bool IsPipe(int fd) {
-    struct stat info{};
-    return fstat(fd, &info) == 0 && (S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode));
-}
-
-// Linux file managers start ELF executables without a terminal. Re-exec the
-// same program inside an installed terminal, without shell interpolation.
-static int LaunchLinuxTerminal(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--no-terminal" || std::string_view(argv[i]) == "--terminal-child") return 0;
-    }
-    if (isatty(STDIN_FILENO) || isatty(STDOUT_FILENO) || IsPipe(STDIN_FILENO) ||
-        ReadEnvironmentVariable("RUN_SCRIPT") || ReadEnvironmentVariable("AUTO_EXIT_ON_STDIN_CLOSE")) return 0;
-    if (!ReadEnvironmentVariable("DISPLAY") && !ReadEnvironmentVariable("WAYLAND_DISPLAY")) return 0;
-    std::error_code ec;
-    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (ec) return -1;
-    std::vector<std::vector<std::string>> candidates = {
-        {"xdg-terminal-exec"}, {"konsole", "-e"}, {"kitty"}, {"alacritty", "-e"},
-        {"foot"}, {"wezterm", "start", "--"}, {"gnome-terminal", "--"},
-        {"xfce4-terminal", "-x"}, {"mate-terminal", "-x"}, {"xterm", "-e"},
-        {"lxterminal", "-e"}, {"tilix", "-e"}
-    };
-    if (const auto configured = ReadEnvironmentVariable("TERMINAL"); configured && !configured->empty()) {
-        // TERMINAL is an executable path/name, not a shell command. Reuse the
-        // appropriate known argument convention when possible.
-        const auto name = std::filesystem::path(*configured).filename().string();
-        auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto& c) { return c[0] == name; });
-        auto chosen = found != candidates.end() ? *found : std::vector<std::string>{*configured, "-e"};
-        chosen[0] = *configured;
-        candidates.insert(candidates.begin(), std::move(chosen));
-    }
-    for (auto& command : candidates) {
-        command.push_back(exe.string());
-        command.push_back("--terminal-child");
-        for (int i = 1; i < argc; ++i) command.emplace_back(argv[i]);
-        std::vector<char*> args;
-        for (auto& arg : command) args.push_back(arg.data());
-        args.push_back(nullptr);
-        pid_t child;
-        if (posix_spawnp(&child, args[0], nullptr, nullptr, args.data(), environ) == 0) return 1;
-    }
-    return -1;
-}
-#endif
-
 int main(int argc, char** argv) {
-#ifdef __linux__
-    const int launch = LaunchLinuxTerminal(argc, argv);
-    if (launch > 0) return 0;
-    if (launch < 0) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Commodiesel terminal",
-            "No terminal emulator could be launched. Install konsole, kitty, alacritty, foot or xterm, or run Commodiesel from an existing terminal.", nullptr);
-        return 1;
-    }
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) != "--terminal-child") continue;
-        std::error_code ec;
-        auto dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
-        for (int depth = 0; !ec && depth < 5 && !dir.empty(); ++depth, dir = dir.parent_path()) {
-            if (std::filesystem::is_directory(dir / "fs", ec)) { std::filesystem::current_path(dir, ec); break; }
-            ec.clear();
-        }
-        break;
-    }
-#else
     (void)argc;
     (void)argv;
-#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         std::cerr << "SDL init failed: " << SDL_GetError() << "\n";
         return 1;
@@ -952,9 +893,7 @@ int main(int argc, char** argv) {
     const auto configuredResolution = ReadOrCreateShellResolution(rt.fs_root);
     rt.fb_width = configuredResolution.width;
     rt.fb_height = configuredResolution.height;
-    rt.hostfast = configuredResolution.hostfast;
-    rt.fullspeed_functions = configuredResolution.fullspeed || rt.hostfast;
-    rt.slice_budget_ns = rt.hostfast ? 14000000ULL : 8000000ULL;
+    rt.fullspeed_functions = configuredResolution.fullspeed;
     rt.unlimited_vram = configuredResolution.unlimited_vram;
     rt.base_vram_bytes = configuredResolution.vram_kb * 1024;
     const SDL_Point initialWindowSize = DefaultWindowSize(rt);
