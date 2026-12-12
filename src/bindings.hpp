@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cpu_scheduler.hpp"
 #include "lua.h"
 #include "lualib.h"
 
@@ -106,9 +107,7 @@ struct Task {
     lua_State* thread{nullptr};
     bool cancelled{false};
     int ref{-1};  // registry reference to keep coroutine alive
-    bool waiting{false};
-    Uint64 wait_until{0};
-    int resume_args{0};  // argument count used for the next lua_resume call
+    CpuSchedule cpu;
 };
 
 struct Runtime {
@@ -122,12 +121,12 @@ struct Runtime {
     std::size_t base_vram_bytes{16 * 1024};
     std::size_t extra_vram_bytes{0};
     bool unlimited_vram{false};
-    int max_task_threads{8};   // includes the main program thread
-    bool fullspeed_functions{false}; // bypass instrumented CPU-cycle throttling only
-    int turbo{20};              // cycles available per ~60 Hz frame (1..60)
-    int cycles_left{20};        // shared across all program tasks
+    bool fullspeed_functions{false}; // bypass paced device/API operations only
+    bool fullspeed_luau{false}; // omit guest CPU instrumentation at compile time
+    int turbo{kTurboDefault};
     std::uint64_t frame_index{0};
-    Uint64 frame_start_ns{0};      // shared ~8ms CPU time slice per frame
+    lua_State* active_thread{nullptr};
+    CpuSchedule* active_cpu{nullptr}; // valid only during lua_resume
     int upload_pixels_left{0}; // 2048 changed pixels earned each 60Hz tick, batched until display
 
     std::vector<std::unique_ptr<Texture>> textures;
@@ -168,8 +167,7 @@ struct Runtime {
     lua_State* L{nullptr};
     lua_State* script_thread{nullptr};
     int script_thread_ref{-1};
-    bool script_waiting{false};
-    Uint64 script_wait_until{0};
+    CpuSchedule script_cpu;
     bool stop_script_requested{false};
     std::string stop_script_message;
 

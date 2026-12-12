@@ -6,18 +6,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cctype>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
-
-bool TerminatesBlock(const Luau::AstStatBlock* block) {
-    if (!block || block->body.size == 0) return false;
-    const Luau::AstStat* last = block->body.data[block->body.size - 1];
-    return last->is<Luau::AstStatReturn>() || last->is<Luau::AstStatBreak>() ||
-           last->is<Luau::AstStatContinue>();
-}
 
 // Luau reports source locations as zero-based line/column offsets.
 struct ChargeVisitor final : Luau::AstVisitor {
@@ -42,17 +36,39 @@ struct ChargeVisitor final : Luau::AstVisitor {
         return pos;
     }
 
-    void chargeAt(Luau::Position p) {
-        injections.push_back({at(p), "\n__cd_cycle();\n"});
+    void chargeAt(Luau::Position p) { chargeAtOffset(at(p)); }
+
+    void chargeAtOffset(std::size_t offset) {
+        // No added newlines: compiler error and debug line numbers stay intact.
+        injections.push_back({offset, " __cd_cycle(); "});
+    }
+
+    bool visit(Luau::AstStatBlock* node) override {
+        // Explicit do/end is represented by an AstStatBlock statement directly
+        // within a surrounding block. Control-flow-owned bodies are not direct
+        // block statements and must not be charged a second time.
+        for (std::size_t i = 0; i < node->body.size; ++i) {
+            auto* nested = node->body.data[i]->as<Luau::AstStatBlock>();
+            if (!nested) continue;
+            const auto begin = at(nested->location.begin);
+            if (original.compare(begin, 2, "do") == 0 &&
+                (begin + 2 == original.size() ||
+                 !(std::isalnum(static_cast<unsigned char>(original[begin+2])) || original[begin+2] == '_'))) {
+                chargeAtOffset(begin + 2);
+            } else if (nested->body.size != 0) {
+                chargeAt(nested->body.data[0]->location.begin);
+            } else {
+                chargeAt(nested->location.begin);
+            }
+        }
+        return true;
     }
 
     bool visit(Luau::AstStatRepeat* node) override {
-        // No turbo cycle is charged; this only checks the shared 8ms slice.
-        injections.push_back({at(node->body->location.begin), "\n__cd_timeslice();\n"});
+        chargeAtOffset(at(node->location.begin) + 6); // after repeat token
         return true;
     }
     bool visit(Luau::AstStatFor* node) override {
-        // A numeric for pays one CPU cycle on each pass, including a continue.
         chargeAt(node->doLocation.end);
         return true;
     }
@@ -64,25 +80,8 @@ struct ChargeVisitor final : Luau::AstVisitor {
         chargeAt(node->doLocation.end);
         return true;
     }
-    bool visit(Luau::AstStatIf* node) override {
-        // Commodiesel charges branch fall-through; explicit return/break/continue
-        // avoids it. An elseif (even 'elseif false') avoids the THEN epilogue.
-        // A bare ELSE remains charged; 'elseif true then' is the fast form.
-        if (!node->elsebody && !TerminatesBlock(node->thenbody)) {
-            chargeAt(node->thenbody->location.end);
-        }
-        if (node->elsebody && node->elsebody->is<Luau::AstStatBlock>()) {
-            auto* body = node->elsebody->as<Luau::AstStatBlock>();
-            if (!TerminatesBlock(body)) chargeAt(body->location.end);
-        }
-        return true;
-    }
-    bool visit(Luau::AstExprFunction* node) override {
-        // Charge only if control reaches a function's end without an explicit
-        // return. Appending a statement after a top-level return is invalid Lua.
-        if (!TerminatesBlock(node->body)) chargeAt(node->body->location.end);
-        return true;
-    }
+    // Conditions and function returns have no measured additional cost.
+
 };
 
 } // namespace
@@ -99,11 +98,16 @@ std::string InstrumentCommodieselCycles(const std::string& source) {
     parsed.root->visit(&visitor);
     std::sort(visitor.injections.begin(), visitor.injections.end(),
               [](const ChargeVisitor::Injection& a, const ChargeVisitor::Injection& b) {
-                  return a.at > b.at;
+                  return a.at < b.at;
               });
-    std::string output = source;
+    std::string output;
+    output.reserve(source.size() + visitor.injections.size() * 15);
+    std::size_t cursor = 0;
     for (const auto& injection : visitor.injections) {
-        output.insert(injection.at, injection.text);
+        output.append(source, cursor, injection.at - cursor);
+        output += injection.text;
+        cursor = injection.at;
     }
+    output.append(source, cursor, std::string::npos);
     return output;
 }

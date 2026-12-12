@@ -1,7 +1,7 @@
 #include "file_utils.hpp"
 
 #include <fstream>
-#include <sstream>
+#include <limits>
 
 namespace {
 
@@ -39,15 +39,21 @@ std::optional<std::filesystem::path> ResolvePathWithinRoot(
 }
 
 bool ReadTextFile(const std::filesystem::path& path, std::string& contents) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        return false;
-    }
-
-    std::ostringstream stream;
-    stream << input.rdbuf();
-    contents = stream.str();
-    return static_cast<bool>(input) || input.eof();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) return false;
+    const auto end = input.tellg();
+    if (end < 0) return false;
+    const auto size = static_cast<std::uintmax_t>(end);
+    if (size > contents.max_size() ||
+        size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max())) return false;
+    input.seekg(0);
+    if (!input) return false;
+    std::string result(static_cast<std::size_t>(size), '\0');
+    if (size && !input.read(result.data(), static_cast<std::streamsize>(size))) return false;
+    contents.swap(result);
+    return true;
 }
 
 bool WriteTextFile(const std::filesystem::path& path, const std::string& contents) {

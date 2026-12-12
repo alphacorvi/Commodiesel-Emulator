@@ -16,6 +16,7 @@
 #include <new>
 #include <random>
 #include <string>
+#include <stdexcept>
 #include <unordered_map>
 #include <cctype>
 #include <cstring>
@@ -46,11 +47,24 @@ enum KeyCode {
     KC_G,
     KC_H,
     KC_E,
+    KC_Escape,
+    KC_L,
+    KC_I,
+    KC_K,
+    KC_J,
+    KC_U,
+    KC_B,
+    KC_C,
+    KC_M,
+    KC_N,
+    KC_O,
+    KC_P,
+    KC_V,
+    KC_Y,
 };
 
 namespace {
 constexpr double kPitchScale = 0.79;  // Slightly lower than raw chip pitch for Commodiesel match.
-constexpr double kQuantumSeconds = 1.0 / 60.0;
 constexpr double kMaxWaitSeconds = 24.0 * 60.0 * 60.0;
 constexpr int kMaxFramebufferWidth = 4096;
 constexpr int kMaxFramebufferHeight = 4096;
@@ -70,10 +84,11 @@ struct TextureHandle {
 };
 
 Runtime* GetRuntime(lua_State* L) {
-    lua_getfield(L, LUA_REGISTRYINDEX, "__rt");
-    auto* rt = static_cast<Runtime*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
-    return rt;
+    return static_cast<Runtime*>(lua_callbacks(L)->userdata);
+}
+
+CpuSchedule* CurrentCpu(Runtime* rt, lua_State* L) {
+    return rt->active_thread == L ? rt->active_cpu : nullptr;
 }
 
 
@@ -129,6 +144,20 @@ const char* KeyCodeName(int keyCode) {
         case KC_G: return "G";
         case KC_H: return "H";
         case KC_E: return "E";
+        case KC_Escape: return "Escape";
+        case KC_L: return "L";
+        case KC_I: return "I";
+        case KC_K: return "K";
+        case KC_J: return "J";
+        case KC_U: return "U";
+        case KC_B: return "B";
+        case KC_C: return "C";
+        case KC_M: return "M";
+        case KC_N: return "N";
+        case KC_O: return "O";
+        case KC_P: return "P";
+        case KC_V: return "V";
+        case KC_Y: return "Y";
         default: return "Unknown";
     }
 }
@@ -242,7 +271,7 @@ int lua_load_source(lua_State* L) {
     const char* name = luaL_optstring(L, 2, "load");
     try {
         Luau::CompileOptions opts;
-        auto bytecode = Luau::compile(InstrumentCommodieselCycles(std::string(source, size)), opts);
+        auto bytecode = Luau::compile(GetRuntime(L)->fullspeed_luau ? std::string(source, size) : InstrumentCommodieselCycles(std::string(source, size)), opts);
         if (luau_load(L, name, bytecode.data(), bytecode.size(), 0) == 0) return 1;
         lua_pushnil(L);
         lua_insert(L, -2);
@@ -282,7 +311,7 @@ int lua_require_fs(lua_State* L) {
     Luau::CompileOptions opts;
     std::string bytecode;
     try {
-        bytecode = Luau::compile(InstrumentCommodieselCycles(code), opts);
+        bytecode = Luau::compile(rt->fullspeed_luau ? code : InstrumentCommodieselCycles(code), opts);
     } catch (const Luau::CompileError& error) {
         luaL_error(L, "%s", error.what());
     }
@@ -291,19 +320,8 @@ int lua_require_fs(lua_State* L) {
         return 0;
     }
 
-    // Commodiesel intentionally does not cache require results: each call runs
-    // the module again and returns that invocation's value.
-    if (lua_pcall(L, 0, LUA_MULTRET, 0) != 0) {
-        lua_error(L);
-        return 0;
-    }
-    const int returns = lua_gettop(L) - 1;  // original module-name argument remains at stack slot 1
-    if (returns <= 0) {
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    // Keep only the first returned value.
-    lua_pushvalue(L, 2);
+    // Return the loaded function; the Lua require wrapper runs it outside a
+    // non-yieldable C call, so instrumented modules may suspend normally.
     return 1;
 }
 
@@ -326,11 +344,11 @@ static Vec2* CheckVec2(lua_State* L, int idx) {
 int lua_vector2_index(lua_State* L) {
     auto* v = CheckVec2(L, 1);
     const char* key = luaL_checkstring(L, 2);
-    if (strcmp(key, "X") == 0) {
+    if (strcmp(key, "X") == 0 || strcmp(key, "x") == 0) {
         lua_pushnumber(L, v->x);
         return 1;
     }
-    if (strcmp(key, "Y") == 0) {
+    if (strcmp(key, "Y") == 0 || strcmp(key, "y") == 0) {
         lua_pushnumber(L, v->y);
         return 1;
     }
@@ -357,11 +375,11 @@ int lua_vector2_index(lua_State* L) {
 int lua_vector2_newindex(lua_State* L) {
     auto* v = CheckVec2(L, 1);
     const char* key = luaL_checkstring(L, 2);
-    if (strcmp(key, "X") == 0) {
+    if (strcmp(key, "X") == 0 || strcmp(key, "x") == 0) {
         v->x = static_cast<float>(luaL_checknumber(L, 3));
         return 0;
     }
-    if (strcmp(key, "Y") == 0) {
+    if (strcmp(key, "Y") == 0 || strcmp(key, "y") == 0) {
         v->y = static_cast<float>(luaL_checknumber(L, 3));
         return 0;
     }
@@ -487,7 +505,8 @@ int lua_stop(lua_State* L) {
     if (quit_all) {
         rt->running = false;
     }
-    luaL_error(L, "stopped");
+    RequestScriptStop(rt, {});
+    if (CurrentCpu(rt, L) && lua_isyieldable(L)) return lua_yield(L, 0);
     return 0;
 }
 
@@ -578,29 +597,21 @@ int lua_beep(lua_State* L) {
     return 0;
 }
 
-// Compiler-inserted budget checkpoints; not a renderer API.
-int lua_cd_timeslice(lua_State* L) {
-    auto* rt = GetRuntime(L);
-    // A repeat-loop pass is free of turbo cycles, but is still subject to
-    // the shared Commodiesel-style server time slice (nominally 8ms).
-    if (rt->frame_start_ns != 0 && SDL_GetTicksNS() - rt->frame_start_ns >= 8000000ULL) {
-        return lua_yield(L, 0);
-    }
-    return 0;
-}
-
+// One checkpoint at each executed loop or standalone do body entry.
 int lua_cd_cycle(lua_State* L) {
     auto* rt = GetRuntime(L);
-    if (rt->frame_start_ns != 0 && SDL_GetTicksNS() - rt->frame_start_ns >= 8000000ULL) {
-        return lua_yield(L, 0);
-    }
-    // FULLSPEED bypasses only compiler-injected function/loop CPU-cycle costs.
-    // The independent 8ms timeslice above remains active (SKILL.md behavior).
-    if (rt->fullspeed_functions) return 0;
-    if (--rt->cycles_left <= 0) {
-        // The next Luau instruction resumes in the next 60 Hz frame.
-        // A callback which cannot yield fails, as it does on Commodiesel.
-        rt->cycles_left = 0;
+    auto* cpu = CurrentCpu(rt, L);
+    if (!cpu || rt->fullspeed_luau) return 0;
+    const bool exhausted = cpu->charge(rt->turbo);
+    // Check wall time at each checkpoint. A non-yieldable native call must
+    // finish first; carry a pending suspension into the next safe checkpoint.
+    if (rt->stop_script_requested || exhausted || cpu->pending_yield ||
+        cpu->time_exhausted(SDL_GetTicksNS())) {
+        if (!lua_isyieldable(L)) {
+            cpu->pending_yield = true;
+            return 0;
+        }
+        cpu->reset_budget();
         return lua_yield(L, 0);
     }
     return 0;
@@ -636,29 +647,23 @@ int lua_os_env(lua_State* L) {
 int lua_os_turbo(lua_State* L) {
     auto* rt = GetRuntime(L);
     const int speed = luaL_checkinteger(L, 1);
-    if (speed < 1 || speed > 60) luaL_error(L, "turbo must be 1..60");
-    rt->turbo = speed;
-    rt->cycles_left = speed;
+    if (speed < kTurboMin || speed > kTurboMax) luaL_error(L, "turbo must be 1..600 (verified range)");
+    rt->turbo = speed; // preserve each thread's gross charge and wait credit
     return 0;
 }
 
 int lua_wait(lua_State* L) {
     auto* rt = GetRuntime(L);
-    double seconds = luaL_optnumber(L, 1, kQuantumSeconds);
-    if (!std::isfinite(seconds) || seconds > kMaxWaitSeconds) {
+    const double seconds = luaL_optnumber(L, 1, 0.0);
+    if (!std::isfinite(seconds) || seconds > kMaxWaitSeconds)
         luaL_error(L, "wait duration must be finite and no greater than 24 hours");
-    }
-    if (seconds <= 0.0) seconds = kQuantumSeconds;
-    Uint32 ms = static_cast<Uint32>(std::ceil(seconds * 1000.0));
-    if (ms == 0) ms = 1;
-    // Cooperative one-frame-ish wait so gameplay timing is stable.
-    if (L == rt->script_thread) {
-        rt->script_waiting = true;
-        rt->script_wait_until = SDL_GetTicks() + static_cast<Uint64>(ms);
-        return lua_yield(L, 0);
-    }
-    lua_pushnumber(L, seconds);
-    return lua_yield(L, 1);
+    auto* cpu = CurrentCpu(rt, L);
+    if (!cpu || !lua_isyieldable(L)) luaL_error(L, "wait requires a yieldable scheduled thread");
+    if (!rt->fullspeed_luau) cpu->grant_wait_credit(rt->turbo);
+    const auto now = SDL_GetTicksNS();
+    const auto duration = static_cast<Uint64>(std::ceil(std::max(0.0, seconds) * 1e9));
+    cpu->suspend_until(now, duration, true);
+    return lua_yield(L, 0);
 }
 
 // color3.fromPalette
@@ -849,16 +854,13 @@ int lua_texture_setpixels(lua_State* L) {
     auto* rt = GetRuntime(L);
     const bool duplicate = tex->last_set_frame == rt->frame_index;
     tex->last_set_frame = rt->frame_index;
-    if (duplicate) {
-        // Stock Commodiesel yields when SetPixels targets the same texture twice
-        // in one frame. Changed pixels will be uploaded on a later frame.
-        if (L == rt->script_thread) {
-            rt->script_waiting = true;
-            rt->script_wait_until = SDL_GetTicks() + 17;
+    if (duplicate && !rt->fullspeed_functions) {
+        // Device pacing is independent of Lua CPU accounting.
+        auto* cpu = CurrentCpu(rt, L);
+        if (cpu && lua_isyieldable(L)) {
+            cpu->suspend_until(SDL_GetTicksNS(), 0, false);
             return lua_yield(L, 0);
         }
-        lua_pushnumber(L, kQuantumSeconds);
-        return lua_yield(L, 1);
     }
     return 0;
 }
@@ -971,15 +973,15 @@ int lua_sprite_new(lua_State* L) {
     auto* rt = GetRuntime(L);
     auto* tex = CheckTexture(L, 1);
     Vec2 size{static_cast<float>(tex->w), static_cast<float>(std::min(tex->h, 82))};
-    // Default position: center the sprite on the current framebuffer (matches original Commodiesel behavior).
-    Vec2 pos{static_cast<float>(rt->fb_width) * 0.5f - size.x * 0.5f,
-             static_cast<float>(rt->fb_height) * 0.5f - size.y * 0.5f};
     if (!lua_isnoneornil(L, 2)) {
         if (!lua_istable(L, 2) && !IsVector2(L, 2)) {
             luaL_error(L, "sprite size must be vector2");
         }
         size = TableToVec2(L, 2);
     }
+    // Default position: center the sprite on the current framebuffer (matches original Commodiesel behavior).
+    Vec2 pos{static_cast<float>(rt->fb_width) * 0.5f - size.x * 0.5f,
+             static_cast<float>(rt->fb_height) * 0.5f - size.y * 0.5f};
     if (!lua_isnoneornil(L, 3)) {
         if (!lua_istable(L, 3) && !IsVector2(L, 3)) {
             luaL_error(L, "sprite position must be vector2");
@@ -1461,7 +1463,7 @@ int lua_os_setdir(lua_State* L) {
 }
 
 int lua_os_clock(lua_State* L) {
-    lua_pushnumber(L, SDL_GetTicks() / 1000.0);
+    lua_pushnumber(L, SDL_GetTicksNS() / 1e9);
     return 1;
 }
 
@@ -1624,8 +1626,7 @@ int lua_task_spawn(lua_State* L) {
     auto* rt = GetRuntime(L);
     luaL_checktype(L, 1, LUA_TFUNCTION);
     if (rt && rt->stop_script_requested) return 0;
-    if (rt->tasks.size() >= kHardTaskLimit ||
-        static_cast<int>(rt->tasks.size()) >= rt->max_task_threads - 1) {
+    if (rt->tasks.size() >= kHardTaskLimit) {
         // spawn/delay may fail with nil when all eight hardware thread slots are used.
         lua_pushnil(L);
         return 1;
@@ -1636,7 +1637,7 @@ int lua_task_spawn(lua_State* L) {
     lua_pushvalue(L, 1);                          // copy function
     lua_xmove(L, thread, 1);                      // move fn to coroutine stack
     try {
-        rt->tasks.push_back(Task{thread, false, ref, false, 0, 0});
+        rt->tasks.push_back(Task{thread, false, ref, {}});
     } catch (const std::bad_alloc&) {
         lua_unref(L, ref);
         luaL_error(L, "unable to allocate task storage");
@@ -1654,8 +1655,7 @@ int lua_task_delay(lua_State* L) {
     if (!std::isfinite(sec) || sec > kMaxWaitSeconds) {
         luaL_error(L, "task delay must be finite and no greater than 24 hours");
     }
-    if (rt->tasks.size() >= kHardTaskLimit ||
-        static_cast<int>(rt->tasks.size()) >= rt->max_task_threads - 1) {
+    if (rt->tasks.size() >= kHardTaskLimit) {
         // spawn/delay may fail with nil when all eight hardware thread slots are used.
         lua_pushnil(L);
         return 1;
@@ -1669,9 +1669,10 @@ int lua_task_delay(lua_State* L) {
     lua_pushvalue(L, 2);
     lua_xmove(L, thread, 1);
 
-    Uint32 waitMs = static_cast<Uint32>(std::ceil(std::max(0.0, sec) * 1000.0));
+    CpuSchedule cpu;
+    cpu.suspend_until(SDL_GetTicksNS(), static_cast<Uint64>(std::ceil(std::max(0.0, sec) * 1e9)), false);
     try {
-        rt->tasks.push_back(Task{thread, false, ref, true, SDL_GetTicks() + waitMs, 0});
+        rt->tasks.push_back(Task{thread, false, ref, cpu});
     } catch (const std::bad_alloc&) {
         lua_unref(L, ref);
         luaL_error(L, "unable to allocate task storage");
@@ -1709,7 +1710,9 @@ void PushControlState(lua_State* L, const Vec2& joy, bool a, bool b, bool start,
 void FireControlCallbacks(Runtime& rt, int port, const std::string& type, lua_Number value1, lua_Number value2,
                           bool btnval) {
     if (!rt.L) return;
-    for (const auto& cb : rt.control_callbacks) {
+    // Callbacks can register new listeners. Dispatch a stable snapshot.
+    const auto callbacks = rt.control_callbacks;
+    for (const auto& cb : callbacks) {
         if (cb.port != port) continue;
         lua_getref(rt.L, cb.ref);  // callback fn
         if (!lua_isfunction(rt.L, -1)) {
@@ -1821,14 +1824,11 @@ void RegisterBindings(Runtime& rt) {
         lua_setfield(L, -2, "clone");
     }
     lua_pop(L, 1);
-    lua_pushlightuserdata(L, &rt);
-    lua_setfield(L, LUA_REGISTRYINDEX, "__rt");
+    lua_callbacks(L)->userdata = &rt;
     RegisterMetatables(L);
 
     // Internal compiler-inserted throttle. Source instrumentation retains
     // Luau control-flow semantics and only calls this at chargeable sites.
-    lua_pushcfunction(L, lua_cd_timeslice, "__cd_timeslice");
-    lua_setglobal(L, "__cd_timeslice");
     lua_pushcfunction(L, lua_cd_cycle, "__cd_cycle");
     lua_setglobal(L, "__cd_cycle");
 
@@ -1906,6 +1906,20 @@ void RegisterBindings(Runtime& rt) {
     setkc("G", KC_G);
     setkc("H", KC_H);
     setkc("E", KC_E);
+    setkc("Escape", KC_Escape);
+    setkc("L", KC_L);
+    setkc("I", KC_I);
+    setkc("K", KC_K);
+    setkc("J", KC_J);
+    setkc("U", KC_U);
+    setkc("B", KC_B);
+    setkc("C", KC_C);
+    setkc("M", KC_M);
+    setkc("N", KC_N);
+    setkc("O", KC_O);
+    setkc("P", KC_P);
+    setkc("V", KC_V);
+    setkc("Y", KC_Y);
     lua_pushvalue(L, -1);                 // duplicate keycodeById cache
     lua_setfield(L, LUA_REGISTRYINDEX, "__enum_keycode_by_id");
     lua_pop(L, 1);                        // pop keycodeById cache
@@ -2063,8 +2077,25 @@ void RegisterBindings(Runtime& rt) {
     lua_setglobal(L, "load");
 
     // filesystem-backed require
-    lua_pushcfunction(L, lua_require_fs, "require");
+    lua_pushcfunction(L, lua_require_fs, "require_loader");
+    lua_setglobal(L, "__cd_require_loader");
+    const auto wrapper = Luau::compile(R"lua(
+        local loader = __cd_require_loader
+        return function(name)
+            local module = loader(name)
+            local results = table.pack(module())
+            if results.n == 0 then return true end
+            return results[1]
+        end
+    )lua");
+    if (luau_load(L, "=require", wrapper.data(), wrapper.size(), 0) != 0 ||
+        lua_pcall(L, 0, 1, 0) != 0) {
+        const char* error = lua_tostring(L, -1);
+        throw std::runtime_error(error ? error : "cannot initialize require");
+    }
     lua_setglobal(L, "require");
+    lua_pushnil(L);
+    lua_setglobal(L, "__cd_require_loader");
 
 
 }
@@ -2217,7 +2248,8 @@ void PumpEvents(Runtime& rt) {
             rt.running = false;
         } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
             bool pressed = (e.type == SDL_EVENT_KEY_DOWN);
-            if (pressed && (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_F10)) {
+            if (pressed && (e.key.key == SDLK_F10 ||
+                            (e.key.key == 'c' && (e.key.mod & SDL_KMOD_CTRL)))) {
                 RequestScriptStop(&rt, "stopped");
                 continue;
             }
@@ -2238,6 +2270,20 @@ void PumpEvents(Runtime& rt) {
                 case 'g': kc = KC_G; break;
                 case 'h': kc = KC_H; break;
                 case 'e': kc = KC_E; break;
+                case SDLK_ESCAPE: kc = KC_Escape; break;
+                case 'l': kc = KC_L; break;
+                case 'i': kc = KC_I; break;
+                case 'k': kc = KC_K; break;
+                case 'j': kc = KC_J; break;
+                case 'u': kc = KC_U; break;
+                case 'b': kc = KC_B; break;
+                case 'c': kc = KC_C; break;
+                case 'm': kc = KC_M; break;
+                case 'n': kc = KC_N; break;
+                case 'o': kc = KC_O; break;
+                case 'p': kc = KC_P; break;
+                case 'v': kc = KC_V; break;
+                case 'y': kc = KC_Y; break;
                 case SDLK_UP: kc = KC_Up; break;
                 case SDLK_DOWN: kc = KC_Down; break;
                 case SDLK_LEFT: kc = KC_Left; break;
@@ -2344,7 +2390,7 @@ void RenderFrame(Runtime& rt) {
         // framebuffer. Keep the 2048-pixel-per-frame limit shared by every texture.
         for (int row = 0; row < tex->h; ++row) {
             if (!tex->dirty_rows[static_cast<std::size_t>(row)]) continue;
-            if (rt.upload_pixels_left < tex->w) break;
+            if (!rt.fullspeed_functions && rt.upload_pixels_left < tex->w) break;
             std::array<std::uint32_t, 8u> upload{};
             for (int x = 0; x < tex->w; ++x) {
                 const int index = row * tex->w + x;
@@ -2356,7 +2402,7 @@ void RenderFrame(Runtime& rt) {
                 return false;
             }
             tex->dirty_rows[static_cast<std::size_t>(row)] = 0;
-            rt.upload_pixels_left -= tex->w;
+            if (!rt.fullspeed_functions) rt.upload_pixels_left -= tex->w;
         }
         tex->dirty = std::any_of(tex->dirty_rows.begin(), tex->dirty_rows.end(),
                                  [](std::uint8_t d) { return d != 0; });

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -177,6 +178,7 @@ struct ShellResolution {
     int width = 100;
     int height = 82;
     bool fullspeed = false;
+    bool fullspeed_luau = false;
     bool unlimited_vram = false;
     std::size_t vram_kb = 16;
 };
@@ -185,7 +187,7 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
     const auto config = fsRoot / ".shellrc";
     if (!std::filesystem::exists(config)) {
         std::ofstream out(config);
-        if (out) out << "# Commodiesel shell configuration\nset RESOLUTION 100x82\nset FULLSPEED off\nset VRAM 16KB\n";
+        if (out) out << "# Commodiesel shell configuration\nset RESOLUTION 100x82\nset FULLSPEED off\nset FULLSPEED_LUAU off\nset VRAM 16KB\n";
     }
     ShellResolution resolution;
     std::ifstream in(config);
@@ -197,10 +199,11 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
         std::string command, key, value;
         if (!(words >> command >> key >> value)) continue;
         if (command != "set") continue;
-        if (key == "FULLSPEED") {
-            if (value == "1" || value == "on" || value == "true") resolution.fullspeed = true;
-            else if (value == "0" || value == "off" || value == "false") resolution.fullspeed = false;
-            else std::cerr << "Ignoring invalid .shellrc FULLSPEED: " << value << '\n';
+        if (key == "FULLSPEED" || key == "FULLSPEED_LUAU") {
+            bool& enabled = key == "FULLSPEED" ? resolution.fullspeed : resolution.fullspeed_luau;
+            if (value == "1" || value == "on" || value == "true") enabled = true;
+            else if (value == "0" || value == "off" || value == "false") enabled = false;
+            else std::cerr << "Ignoring invalid .shellrc " << key << ": " << value << '\n';
             continue;
         }
         if (key == "VRAM") {
@@ -284,17 +287,15 @@ static void ResetRuntime(Runtime& rt) {
     UnlockRuntimeAudio(rt);
     rt.script_thread = nullptr;
     rt.script_thread_ref = LUA_NOREF;
-    rt.script_waiting = false;
-    rt.script_wait_until = 0;
+    rt.script_cpu = {};
+    rt.active_cpu = nullptr;
+    rt.active_thread = nullptr;
     rt.stop_script_requested = false;
     rt.stop_script_message.clear();
 
     rt.extra_vram_bytes = 0;
-    rt.max_task_threads = 8;
-    rt.turbo = 20;
-    rt.cycles_left = 20;
+    // Keep the shell/user-selected turbo across program changes.
     rt.frame_index = 0;
-    rt.frame_start_ns = SDL_GetTicksNS();
     rt.upload_pixels_left = 0;
     SDL_Texture* replacement = nullptr;
     if (rt.renderer) {
@@ -340,7 +341,9 @@ static void ContainHostException(Runtime& rt, const char* detail) noexcept {
         rt.L = nullptr;
         rt.script_thread = nullptr;
         rt.script_thread_ref = LUA_NOREF;
-        rt.script_waiting = false;
+        rt.script_cpu = {};
+        rt.active_cpu = nullptr;
+        rt.active_thread = nullptr;
         rt.stop_script_requested = false;
         rt.stop_script_message.clear();
         rt.tasks.clear();
@@ -372,6 +375,27 @@ static void PushArguments(lua_State* L, const std::vector<std::string>& args) {
     lua_setglobal(L, "arguments");
 }
 
+// Resume only once per scheduler tick. Explicit waits return the measured
+// elapsed wall time, including any scheduling delay.
+static int ResumeScheduled(Runtime& rt, lua_State* thread, CpuSchedule& cpu, int nargs = 0) {
+    const auto now = SDL_GetTicksNS();
+    if (cpu.waiting) {
+        if (cpu.return_elapsed) {
+            lua_pushnumber(thread, static_cast<double>(now - cpu.wait_start_ns) / 1e9);
+            ++nargs;
+        }
+        cpu.waiting = false;
+        cpu.return_elapsed = false;
+    }
+    cpu.begin_slice(now);
+    rt.active_thread = thread;
+    rt.active_cpu = &cpu;
+    const int status = lua_resume(thread, nullptr, nargs);
+    rt.active_cpu = nullptr;
+    rt.active_thread = nullptr;
+    return status;
+}
+
 static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std::vector<std::string>& args) {
     // Close any previous script state
     if (rt.L) {
@@ -384,19 +408,21 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
     }
     rt.L = luaL_newstate();
     if (!rt.L) return false;
+    rt.tasks.reserve(7); // keep active task CPU pointers stable during spawn/delay
     RegisterBindings(rt);
     PushArguments(rt.L, args);
     // Run the script on a private scheduler thread so wait() can yield safely.
     rt.script_thread = lua_newthread(rt.L);
     rt.script_thread_ref = lua_ref(rt.L, -1);  // keep alive in registry
     lua_pop(rt.L, 1);                          // pop thread
-    rt.script_waiting = false;
-    rt.script_wait_until = 0;
+    rt.script_cpu = {};
+    rt.active_cpu = nullptr;
+    rt.active_thread = nullptr;
 
     Luau::CompileOptions opts;
     std::string bytecode;
     try {
-        bytecode = Luau::compile(InstrumentCommodieselCycles(code), opts);
+        bytecode = Luau::compile(rt.fullspeed_luau ? code : InstrumentCommodieselCycles(code), opts);
     } catch (const Luau::CompileError& e) {
         std::cerr << e.what() << "\n";
         StopActiveScript(rt);
@@ -412,9 +438,11 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
         return false;
     }
 
-    rt.cycles_left = rt.turbo;
-    rt.frame_start_ns = SDL_GetTicksNS();
-    int status = lua_resume(rt.script_thread, nullptr, 0);
+    int status = ResumeScheduled(rt, rt.script_thread, rt.script_cpu);
+    if (rt.stop_script_requested) {
+        StopActiveScript(rt, rt.stop_script_message);
+        return true;
+    }
     if (status != LUA_YIELD && status != LUA_OK) {
         PrintLuaError(rt.script_thread, "script runtime error (non-string)");
         StopActiveScript(rt);
@@ -425,8 +453,7 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
         if (rt.script_thread_ref != LUA_NOREF) lua_unref(rt.L, rt.script_thread_ref);
         rt.script_thread_ref = LUA_NOREF;
         rt.script_thread = nullptr;
-        rt.script_waiting = false;
-        rt.script_wait_until = 0;
+        rt.script_cpu = {};
     }
     return true;
 }
@@ -453,7 +480,8 @@ static void ShellLoop(Runtime& rt) {
     Uint64 nextRender = nextTick;
     std::cout << "display FPS cap: " << (60.0 / static_cast<double>(resolutionSteps > 0 ? resolutionSteps : 1ULL))
               << " (" << rt.fb_width << "x" << rt.fb_height << ")"
-              << "; function fullspeed: " << (rt.fullspeed_functions ? "on" : "off") << '\n';
+              << "; function fullspeed: " << (rt.fullspeed_functions ? "on" : "off")
+              << "; Luau fullspeed: " << (rt.fullspeed_luau ? "on" : "off") << '\n';
     const bool autoExitOnStdinClose = ReadEnvironmentVariable("AUTO_EXIT_ON_STDIN_CLOSE").has_value();
 
     // Optional one-shot auto-run via environment variable RUN_SCRIPT (value = filename plus optional args)
@@ -476,7 +504,7 @@ static void ShellLoop(Runtime& rt) {
 
     while (rt.running) {
         try {
-        // Keep the 60 Hz script/CPU scheduler capped, regardless of FULLSPEED.
+        // Keep display, explicit waits and task scheduling at 60 Hz in both speed modes.
         Uint64 nowPc = SDL_GetPerformanceCounter();
         if (nowPc < nextTick) {
             Uint64 remainCounts = nextTick - nowPc;
@@ -488,8 +516,8 @@ static void ShellLoop(Runtime& rt) {
         }
         Uint64 frameStartPc = SDL_GetPerformanceCounter();
         nextTick += tickCounts;
-        if (frameStartPc > nextTick + tickCounts * 4) {
-            // If we're far behind, resync instead of running permanently fast/slow.
+        if (frameStartPc >= nextTick) {
+            // Never manufacture catch-up CPU ticks after a long host stall.
             nextTick = frameStartPc + tickCounts;
         }
 
@@ -508,8 +536,6 @@ static void ShellLoop(Runtime& rt) {
             nextRender = renderNow + (renderTickCounts > 0 ? renderTickCounts : 1ULL);
         }
         ++rt.frame_index;
-        rt.cycles_left = rt.turbo;
-        rt.frame_start_ns = SDL_GetTicksNS();
 
         // Stable fixed dt for compatibility timing.
         double dt = kShellTickSeconds;
@@ -537,22 +563,17 @@ static void ShellLoop(Runtime& rt) {
             // also continue running any active script coroutine
         }
 
-        // Resume active script coroutine each tick
-        if (rt.L && rt.script_thread) {
-            if (!rt.script_waiting || SDL_GetTicks() >= rt.script_wait_until) {
-                rt.script_waiting = false;
-                int status = lua_resume(rt.script_thread, nullptr, 0);
-                if (status == LUA_OK) {
-                    // Keep runtime loaded until explicit `stop`.
-                    if (rt.script_thread_ref != LUA_NOREF) lua_unref(rt.L, rt.script_thread_ref);
-                    rt.script_thread_ref = LUA_NOREF;
-                    rt.script_thread = nullptr;
-                    rt.script_waiting = false;
-                    rt.script_wait_until = 0;
-                } else if (status != LUA_YIELD) {
-                    PrintLuaError(rt.script_thread, "script runtime error (non-string)");
-                    StopActiveScript(rt);
-                }
+        // Main and spawned workers each own independent persistent accounting.
+        if (rt.L && rt.script_thread && rt.script_cpu.ready(SDL_GetTicksNS())) {
+            const int status = ResumeScheduled(rt, rt.script_thread, rt.script_cpu);
+            if (status == LUA_OK) {
+                if (rt.script_thread_ref != LUA_NOREF) lua_unref(rt.L, rt.script_thread_ref);
+                rt.script_thread_ref = LUA_NOREF;
+                rt.script_thread = nullptr;
+                rt.script_cpu = {};
+            } else if (status != LUA_YIELD) {
+                PrintLuaError(rt.script_thread, "script runtime error (non-string)");
+                StopActiveScript(rt);
             }
         }
 
@@ -570,38 +591,20 @@ static void ShellLoop(Runtime& rt) {
                     rt.tasks.erase(rt.tasks.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
-                if (rt.tasks[i].waiting) {
-                    if (SDL_GetTicks() >= rt.tasks[i].wait_until) {
-                        rt.tasks[i].waiting = false;
-                    } else {
-                        ++i;
-                        continue;
-                    }
+                if (!rt.tasks[i].cpu.ready(SDL_GetTicksNS())) {
+                    ++i;
+                    continue;
                 }
-
                 lua_State* thr = rt.tasks[i].thread;
-                int nargs = rt.tasks[i].resume_args;
-                rt.tasks[i].resume_args = 0;
-                int status = lua_resume(thr, nullptr, nargs);
+                const int status = ResumeScheduled(rt, thr, rt.tasks[i].cpu);
                 if (status == LUA_OK) {
                     lua_unref(rt.L, rt.tasks[i].ref);
                     rt.tasks.erase(rt.tasks.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
                 if (status == LUA_YIELD) {
-                    if (lua_gettop(thr) >= 1 && lua_isnumber(thr, -1)) {
-                        // task.wait()/wait() yields delay seconds from task coroutines.
-                        // Honor that delay so scripts run at intended speed.
-                        double seconds = lua_tonumber(thr, -1);
-                        lua_pop(thr, 1);
-                        if (seconds > 0.0) {
-                            Uint32 delayMs = static_cast<Uint32>(std::ceil(seconds * 1000.0));
-                            if (delayMs < 1) delayMs = 1;
-                            rt.tasks[i].waiting = true;
-                            rt.tasks[i].wait_until = SDL_GetTicks() + delayMs;
-                        }
-                    }
                     ++i;
+                    if (rt.stop_script_requested) break;
                     continue;
                 }
 
@@ -649,7 +652,9 @@ static void ShellLoop(Runtime& rt) {
             std::cout << "make -// create a new file [filename -c contents]\n";
             std::cout << "run -// execute .lua files [filename] [arguments]\n";
             std::cout << "cls -// clear text in terminal\n";
-            std::cout << "turbo -// CPU cycles/frame [1..60] (default 20)\n";
+            std::cout << "turbo -// 1000 units per level per thread [1..600]\n";
+            std::cout << "fullspeed -// bypass API pacing [on|off|toggle]\n";
+            std::cout << "fullspeed_luau -// disable Luau throttling [on|off|toggle] (next program)\n";
             std::cout << "scale -// set integer window scale [1..20]\n";
             std::cout << "fullscreen -// set fullscreen [on|off|toggle]\n";
             std::cout << "shell:/> ";
@@ -824,12 +829,26 @@ static void ShellLoop(Runtime& rt) {
             std::cout << "shell:/> ";
         } else if (cmd == "turbo") {
             int speed = 0;
-            if (!(iss >> speed) || speed < 1 || speed > 60) {
-                std::cout << "usage: turbo <1..60> (default 20)\n";
+            if (!(iss >> speed) || speed < kTurboMin || speed > kTurboMax) {
+                std::cout << "usage: turbo <1..600> (default 20)\n";
             } else {
                 rt.turbo = speed;
-                rt.cycles_left = speed;
                 std::cout << "turbo=" << speed << "\n";
+            }
+            std::cout << "shell:/> ";
+        } else if (cmd == "fullspeed" || cmd == "fullspeed_luau") {
+            bool& enabled = cmd == "fullspeed" ? rt.fullspeed_functions : rt.fullspeed_luau;
+            std::string mode;
+            iss >> mode;
+            if (mode.empty()) {
+                std::cout << cmd << '=' << (enabled ? "on" : "off") << '\n';
+            } else if (mode != "on" && mode != "off" && mode != "toggle") {
+                std::cout << "usage: " << cmd << " [on|off|toggle]\n";
+            } else if (cmd == "fullspeed_luau" && rt.L) {
+                std::cout << "stop the current program before changing Luau instrumentation\n";
+            } else {
+                enabled = mode == "toggle" ? !enabled : mode == "on";
+                std::cout << cmd << '=' << (enabled ? "on" : "off") << '\n';
             }
             std::cout << "shell:/> ";
         } else if (cmd == "scale") {
@@ -894,6 +913,7 @@ int main(int argc, char** argv) {
     rt.fb_width = configuredResolution.width;
     rt.fb_height = configuredResolution.height;
     rt.fullspeed_functions = configuredResolution.fullspeed;
+    rt.fullspeed_luau = configuredResolution.fullspeed_luau;
     rt.unlimited_vram = configuredResolution.unlimited_vram;
     rt.base_vram_bytes = configuredResolution.vram_kb * 1024;
     const SDL_Point initialWindowSize = DefaultWindowSize(rt);
