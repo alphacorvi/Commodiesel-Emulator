@@ -597,16 +597,52 @@ int lua_beep(lua_State* L) {
     return 0;
 }
 
+// Luau 0.747 invokes this hook at VM safepoints, even with uninstrumented
+// source. Do not yield/error from GC or cross a native C/metamethod boundary.
+// Only the SDL/main thread accesses the VM and runtime graphics state.
+void HostInterrupt(lua_State* L, int gc) {
+    if (gc >= 0) return;
+    auto* rt = GetRuntime(L);
+    if (!rt) return;
+    auto* cpu = CurrentCpu(rt, L);
+    if (rt->stop_script_requested) {
+        if (cpu && lua_isyieldable(L)) { lua_yield(L, 0); return; }
+        luaL_error(L, "script stopped");
+        return;
+    }
+    // A charge incurred in a native callback must be deferred until the VM
+    // reaches a yieldable point. Budget suspension is not host preemption.
+    if (cpu && cpu->pending_yield && lua_isyieldable(L)) {
+        cpu->reset_budget();
+        lua_yield(L, 0);
+        return;
+    }
+    if ((++rt->interrupt_samples & kInterruptSampleMask) != 0) return;
+    const auto now = SDL_GetTicksNS();
+    if (cpu && cpu->time_exhausted(now) && lua_isyieldable(L)) {
+        cpu->host_yield();
+        lua_yield(L, 0);
+        return;
+    }
+    // Synchronous callbacks (including GPIO called on the root state) cannot
+    // be suspended by lua_resume. Stop pathological callbacks rather than
+    // freezing the UI indefinitely. Native C calls with no VM safepoints are
+    // not preemptible by this mechanism.
+    const auto start = rt->callback_start_ns ? rt->callback_start_ns :
+                       (rt->active_cpu ? rt->active_cpu->slice_start_ns : 0);
+    if (start && now - start >= kNonYieldableLimitNs) {
+        RequestScriptStop(rt, "non-yieldable Lua callback exceeded host watchdog (250 ms)");
+        luaL_error(L, "non-yieldable Lua callback exceeded host watchdog");
+    }
+}
+
 // One checkpoint at each executed loop or standalone do body entry.
 int lua_cd_cycle(lua_State* L) {
     auto* rt = GetRuntime(L);
     auto* cpu = CurrentCpu(rt, L);
     if (!cpu || rt->fullspeed_luau) return 0;
-    const bool exhausted = cpu->charge(rt->turbo);
-    // Check wall time at each checkpoint. A non-yieldable native call must
-    // finish first; carry a pending suspension into the next safe checkpoint.
-    if (rt->stop_script_requested || exhausted || cpu->pending_yield ||
-        cpu->time_exhausted(SDL_GetTicksNS())) {
+    const bool exhausted = cpu->charge(rt->effective_turbo());
+    if (rt->stop_script_requested || exhausted || cpu->pending_yield) {
         if (!lua_isyieldable(L)) {
             cpu->pending_yield = true;
             return 0;
@@ -659,7 +695,7 @@ int lua_wait(lua_State* L) {
         luaL_error(L, "wait duration must be finite and no greater than 24 hours");
     auto* cpu = CurrentCpu(rt, L);
     if (!cpu || !lua_isyieldable(L)) luaL_error(L, "wait requires a yieldable scheduled thread");
-    if (!rt->fullspeed_luau) cpu->grant_wait_credit(rt->turbo);
+    if (!rt->fullspeed_luau) cpu->grant_wait_credit(rt->effective_turbo());
     const auto now = SDL_GetTicksNS();
     const auto duration = static_cast<Uint64>(std::ceil(std::max(0.0, seconds) * 1e9));
     cpu->suspend_until(now, duration, true);
@@ -1712,7 +1748,10 @@ void FireControlCallbacks(Runtime& rt, int port, const std::string& type, lua_Nu
     if (!rt.L) return;
     // Callbacks can register new listeners. Dispatch a stable snapshot.
     const auto callbacks = rt.control_callbacks;
+    const auto previousStart = rt.callback_start_ns;
+    rt.callback_start_ns = SDL_GetTicksNS();
     for (const auto& cb : callbacks) {
+        if (rt.stop_script_requested) break;
         if (cb.port != port) continue;
         lua_getref(rt.L, cb.ref);  // callback fn
         if (!lua_isfunction(rt.L, -1)) {
@@ -1747,6 +1786,7 @@ void FireControlCallbacks(Runtime& rt, int port, const std::string& type, lua_Nu
             }
         }
     }
+    rt.callback_start_ns = previousStart;
 }
 
 void RegisterMetatables(lua_State* L) {
@@ -1825,6 +1865,7 @@ void RegisterBindings(Runtime& rt) {
     }
     lua_pop(L, 1);
     lua_callbacks(L)->userdata = &rt;
+    lua_callbacks(L)->interrupt = HostInterrupt;
     RegisterMetatables(L);
 
     // Internal compiler-inserted throttle. Source instrumentation retains

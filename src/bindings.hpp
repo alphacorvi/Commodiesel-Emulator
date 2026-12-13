@@ -121,9 +121,12 @@ struct Runtime {
     std::size_t base_vram_bytes{16 * 1024};
     std::size_t extra_vram_bytes{0};
     bool unlimited_vram{false};
-    bool fullspeed_functions{false}; // bypass paced device/API operations only
-    bool fullspeed_luau{false}; // omit guest CPU instrumentation at compile time
-    int turbo{kTurboDefault};
+    bool fullspeed_functions{false}; // effective Turbo 600 + existing device/API bypass
+    bool fullspeed_luau{false}; // no logical CPU limit; host preemption still enabled
+    int turbo{kTurboDefault}; // selected value; FULLSPEED temporarily overrides it
+    int effective_turbo() const { return EffectiveTurbo(turbo, fullspeed_functions); }
+    unsigned interrupt_samples{0};
+    std::uint64_t callback_start_ns{0}; // watchdog for synchronous input callbacks
     std::uint64_t frame_index{0};
     lua_State* active_thread{nullptr};
     CpuSchedule* active_cpu{nullptr}; // valid only during lua_resume
