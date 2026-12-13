@@ -91,6 +91,7 @@ if(WIN32 AND TARGET SDL3::SDL3-shared)
 endif()
 
 # Optional regression targets; the scheduler test has no SDL/Luau dependencies.
+option(BUILD_TESTING "Build scheduler regression tests" OFF)
 include(CTest)
 if(BUILD_TESTING)
     add_executable(scheduler_test tests/scheduler_test.cpp)

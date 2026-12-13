@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -126,7 +127,8 @@ struct Runtime {
     int turbo{kTurboDefault}; // selected value; FULLSPEED temporarily overrides it
     int effective_turbo() const { return EffectiveTurbo(turbo, fullspeed_functions); }
     unsigned interrupt_samples{0};
-    std::uint64_t callback_start_ns{0}; // watchdog for synchronous input callbacks
+    std::uint64_t last_host_event_pump_ns{0};
+    std::deque<SDL_Event> deferred_keyboard_events; // replay only outside active Lua calls
     std::uint64_t frame_index{0};
     lua_State* active_thread{nullptr};
     CpuSchedule* active_cpu{nullptr}; // valid only during lua_resume

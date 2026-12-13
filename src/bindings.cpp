@@ -597,6 +597,31 @@ int lua_beep(lua_State* L) {
     return 0;
 }
 
+// Process host events without calling Lua from inside a running Lua callback.
+// Keyboard input is preserved for the regular event dispatcher; stop and close
+// are host controls and may be handled immediately at VM safepoints.
+void PumpHostOnly(Runtime& rt) {
+    if (!(SDL_WasInit(SDL_INIT_EVENTS) & SDL_INIT_EVENTS)) return;
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_QUIT ||
+            (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && rt.window &&
+             event.window.windowID == SDL_GetWindowID(rt.window))) {
+            rt.running = false;
+            RequestScriptStop(&rt, "stopped");
+            break;
+        }
+        if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) continue;
+        if (event.type == SDL_EVENT_KEY_DOWN &&
+            (event.key.key == SDLK_F10 ||
+             (event.key.key == 'c' && (event.key.mod & SDL_KMOD_CTRL)))) {
+            RequestScriptStop(&rt, "stopped");
+            break;
+        }
+        rt.deferred_keyboard_events.push_back(event);
+    }
+}
+
 // Luau 0.747 invokes this hook at VM safepoints, even with uninstrumented
 // source. Do not yield/error from GC or cross a native C/metamethod boundary.
 // Only the SDL/main thread accesses the VM and runtime graphics state.
@@ -624,15 +649,16 @@ void HostInterrupt(lua_State* L, int gc) {
         lua_yield(L, 0);
         return;
     }
-    // Synchronous callbacks (including GPIO called on the root state) cannot
-    // be suspended by lua_resume. Stop pathological callbacks rather than
-    // freezing the UI indefinitely. Native C calls with no VM safepoints are
-    // not preemptible by this mechanism.
-    const auto start = rt->callback_start_ns ? rt->callback_start_ns :
-                       (rt->active_cpu ? rt->active_cpu->slice_start_ns : 0);
-    if (start && now - start >= kNonYieldableLimitNs) {
-        RequestScriptStop(rt, "non-yieldable Lua callback exceeded host watchdog (250 ms)");
-        luaL_error(L, "non-yieldable Lua callback exceeded host watchdog");
+    // A native callback can legitimately run longer than one host quantum.
+    // Do not abort based on elapsed wall time or force a yield through C frames.
+    // Keep the host event queue serviced; never dispatch another guest callback
+    // or mutate the logical clock/budget here. Normal preemption resumes at the
+    // next yieldable VM safepoint. C calls with no safepoints remain synchronous.
+    if ((!cpu || !lua_isyieldable(L)) &&
+        now - rt->last_host_event_pump_ns >= kHostEventIntervalNs) {
+        rt->last_host_event_pump_ns = now;
+        PumpHostOnly(*rt);
+        if (rt->stop_script_requested) luaL_error(L, "script stopped");
     }
 }
 
@@ -1748,8 +1774,6 @@ void FireControlCallbacks(Runtime& rt, int port, const std::string& type, lua_Nu
     if (!rt.L) return;
     // Callbacks can register new listeners. Dispatch a stable snapshot.
     const auto callbacks = rt.control_callbacks;
-    const auto previousStart = rt.callback_start_ns;
-    rt.callback_start_ns = SDL_GetTicksNS();
     for (const auto& cb : callbacks) {
         if (rt.stop_script_requested) break;
         if (cb.port != port) continue;
@@ -1786,7 +1810,6 @@ void FireControlCallbacks(Runtime& rt, int port, const std::string& type, lua_Nu
             }
         }
     }
-    rt.callback_start_ns = previousStart;
 }
 
 void RegisterMetatables(lua_State* L) {
@@ -2284,8 +2307,16 @@ void AudioCallback(void* userdata, SDL_AudioStream* stream, int additional_amoun
 
 void PumpEvents(Runtime& rt) {
     SDL_Event e;
-    while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_EVENT_QUIT) {
+    while (rt.running) {
+        if (!rt.deferred_keyboard_events.empty()) {
+            e = rt.deferred_keyboard_events.front();
+            rt.deferred_keyboard_events.pop_front();
+        } else if (!SDL_PollEvent(&e)) {
+            break;
+        }
+        if (e.type == SDL_EVENT_QUIT ||
+            (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && rt.window &&
+             e.window.windowID == SDL_GetWindowID(rt.window))) {
             rt.running = false;
         } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
             bool pressed = (e.type == SDL_EVENT_KEY_DOWN);

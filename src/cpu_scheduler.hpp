@@ -7,7 +7,7 @@ constexpr int kTurboMin = 1;
 constexpr int kTurboMax = 600; // highest verified setting, actual CRDG max unknown
 constexpr int kTurboDefault = 20; // preserve original standalone default
 constexpr std::uint64_t kHostSliceNs = 1'000'000; // round-robin host quantum, not a guest limit
-constexpr std::uint64_t kNonYieldableLimitNs = 250'000'000; // emergency host watchdog
+constexpr std::uint64_t kHostEventIntervalNs = 16'000'000; // host-only event pump, not a guest timeout
 constexpr unsigned kInterruptSampleMask = 255; // sample the clock every 256 VM safepoints
 constexpr int EffectiveTurbo(int selected, bool fullspeed) { return fullspeed ? kTurboMax : selected; }
 constexpr std::int64_t TurboBudget(int turbo) { return std::int64_t(turbo) * 1000; }

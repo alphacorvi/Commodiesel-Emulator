@@ -290,7 +290,8 @@ static void ResetRuntime(Runtime& rt) {
     rt.script_cpu = {};
     rt.active_cpu = nullptr;
     rt.active_thread = nullptr;
-    rt.callback_start_ns = 0;
+    rt.last_host_event_pump_ns = 0;
+    rt.deferred_keyboard_events.clear();
     rt.interrupt_samples = 0;
     rt.stop_script_requested = false;
     rt.stop_script_message.clear();
