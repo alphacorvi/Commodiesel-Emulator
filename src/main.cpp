@@ -198,7 +198,6 @@ struct ShellResolution {
     int width = 100;
     int height = 82;
     std::uint8_t textcolour=0, textbg=1, graphicsbg=0;
-    bool approximate_native_accounting = true;
     bool fullspeed_luau = false;
     bool unlimited_vram = false;
     std::size_t vram_kb = 16;
@@ -232,12 +231,6 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
         }
         if (key == "FULLSPEED") {
             // Legacy option intentionally retired; it must not override Turbo or device pacing.
-            continue;
-        }
-        if (key == "CALLBACK_ACCOUNTING") {
-            if (value == "approx") resolution.approximate_native_accounting = true;
-            else if (value == "strict") resolution.approximate_native_accounting = false;
-            else std::cerr << "Ignoring invalid CALLBACK_ACCOUNTING: " << value << '\n';
             continue;
         }
         if (key == "FULLSPEED_LUAU") {
@@ -762,7 +755,6 @@ static void ShellLoop(Runtime& rt) {
             std::cout << "set -// set shell variable [name value]\n";
             std::cout << "unset -// remove shell variable [name]\nsource -// execute commands in a file [filename]\nalias -// set a command shortcut [name command]\nunalias -// remove a shortcut [name]\nwhich -// locate command [name]\nmkdir -// create folder [name]\ncd -// change directory [folder]\n";
             std::cout << "turbo -// 1000 units per level per thread [1..600]\n";
-            std::cout << "callback_accounting -// select empirical or strict native callback accounting [approx|strict] (next program)\n";
             std::cout << "fullspeed_luau -// remove logical CPU limit, keep responsive host scheduling [on|off|toggle] (next program)\n";
             std::cout << "scale -// set integer window scale [1..20]\n";
             std::cout << "fullscreen -// set fullscreen [on|off|toggle]\n";
@@ -898,7 +890,7 @@ static void ShellLoop(Runtime& rt) {
         } else if(cmd=="which"){
             std::string name;iss>>name;bool found=false;
             if(auto it=aliases.find(name);it!=aliases.end()){std::cout<<it->second<<"\n";found=true;}
-            else {const std::string builtins=" help echo list cls make del delete edit read stop run set unset source alias unalias which mkdir cd turbo callback_accounting fullspeed fullspeed_luau scale fullscreen quit exit ";if(!name.empty()&&builtins.find(" "+name+" ")!=std::string::npos){std::cout<<"builtin: "<<name<<"\n";found=true;}}
+            else {const std::string builtins=" help echo list cls make del delete edit read stop run set unset source alias unalias which mkdir cd turbo fullspeed fullspeed_luau scale fullscreen quit exit ";if(!name.empty()&&builtins.find(" "+name+" ")!=std::string::npos){std::cout<<"builtin: "<<name<<"\n";found=true;}}
             if(!found){std::istringstream paths(rt.shell_env.count("PATH")?rt.shell_env.at("PATH"):"/bin");std::string folder;while(std::getline(paths,folder,':')){auto p=ShellPath(rt,folder+"/"+name+".lua");if(p&&std::filesystem::is_regular_file(*p)){std::cout<<folder<<"/"<<name<<".lua\n";found=true;break;}}}
             if(!found)std::cout<<"error: command not found\n";
         } else if(cmd=="source"){
@@ -906,7 +898,7 @@ static void ShellLoop(Runtime& rt) {
         } else if(cmd=="alias"||cmd=="unalias"){
             std::string name,value;iss>>name;std::getline(iss>>std::ws,value);
             if(cmd=="unalias")aliases.erase(name);else if(name.empty()){for(auto& [k,v]:aliases)std::cout<<k<<" "<<v<<"\n";}
-            else if(!value.empty()&&aliases.size()<64){static const std::string builtins=" help echo list cls make del delete edit read stop run set unset source alias unalias which mkdir cd turbo callback_accounting fullspeed fullspeed_luau scale fullscreen quit exit ";if(builtins.find(" "+name+" ")==std::string::npos)aliases[name]=value;else std::cout<<"error: cannot replace builtin command\n";}
+            else if(!value.empty()&&aliases.size()<64){static const std::string builtins=" help echo list cls make del delete edit read stop run set unset source alias unalias which mkdir cd turbo fullspeed fullspeed_luau scale fullscreen quit exit ";if(builtins.find(" "+name+" ")==std::string::npos)aliases[name]=value;else std::cout<<"error: cannot replace builtin command\n";}
         } else if (cmd == "set" || cmd=="unset") {
             std::string key,value;iss>>key;std::getline(iss>>std::ws,value);
             for(char& c:key)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -921,7 +913,7 @@ static void ShellLoop(Runtime& rt) {
                     else {rt.shell_graphicsbg=colour;rt.render.graphicsbg=colour;}
                     rt.shell_env[key]=value;rt.terminal.changed();
                 }catch(...){std::cout<<"error: expected palette index 0..255\n";}
-            } else if(key=="RESOLUTION"||key=="VRAM"||key=="FULLSPEED_LUAU"||key=="CALLBACK_ACCOUNTING") {rt.shell_env[key]=value;std::cout<<"emulator configuration applies on restart\n";}
+            } else if(key=="RESOLUTION"||key=="VRAM"||key=="FULLSPEED_LUAU") {rt.shell_env[key]=value;std::cout<<"emulator configuration applies on restart\n";}
             else if(key.size()<=64&&value.size()<=1000&&(rt.shell_env.count(key)||rt.shell_env.size()<64)){rt.shell_env[key]=value;if(key=="STATUS")rt.terminal.status=ShellExpand(rt,value);rt.terminal.changed();}
             else std::cout<<"error: invalid shell variable\n";
         } else if (cmd == "turbo") {
@@ -933,17 +925,6 @@ static void ShellLoop(Runtime& rt) {
                 std::cout << "turbo=" << speed;
                 if (rt.fullspeed_luau) std::cout << " (logical CPU limit disabled)";
                 std::cout << "\n";
-            }
-
-        } else if (cmd == "callback_accounting") {
-            std::string mode;
-            iss >> mode;
-            if (mode.empty()) std::cout << "callback_accounting=" << (rt.approximate_native_accounting ? "approx" : "strict") << '\n';
-            else if (mode != "approx" && mode != "strict") std::cout << "usage: callback_accounting [approx|strict]\n";
-            else if (rt.L) std::cout << "stop the current program before changing accounting\n";
-            else {
-                rt.approximate_native_accounting = mode == "approx";
-                std::cout << "callback_accounting=" << mode << '\n';
             }
 
         } else if (cmd == "fullspeed") {
@@ -1025,7 +1006,6 @@ static int RunApplication() {
     const auto configuredResolution = ReadOrCreateShellResolution(rt.fs_root);
     rt.fb_width = configuredResolution.width;
     rt.fb_height = configuredResolution.height;
-    rt.approximate_native_accounting = configuredResolution.approximate_native_accounting;
     rt.fullspeed_luau = configuredResolution.fullspeed_luau;
     rt.unlimited_vram = configuredResolution.unlimited_vram;
     rt.base_vram_bytes = configuredResolution.vram_kb * 1024;

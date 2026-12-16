@@ -134,7 +134,6 @@ struct Runtime {
     bool fullspeed_luau{false}; // no logical CPU limit; host preemption still enabled
     int turbo{kTurboDefault}; // selected value
     int effective_turbo() const { return turbo; }
-    bool approximate_native_accounting{true}; // empirical callback model, optional strict comparison
     NativeWatchdog native_watchdog;
     lua_State* native_watchdog_thread{nullptr};
     unsigned interrupt_samples{0};

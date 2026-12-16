@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 
-// Skill2.md and real-hardware measurements, December 2026.
+// Scheduler timing and host fairness constants.
 constexpr int kTurboMin = 1;
 constexpr int kTurboMax = 600; // highest verified accepted setting
 constexpr int kTurboDefault = 20;
@@ -16,9 +16,8 @@ constexpr std::int64_t TurboBudget(int turbo) { return std::int64_t(turbo) * 100
 // Approximate fit to sustained simple native-callback loops at Turbo 60:
 // 60,000 * 60 * 35/8 = 15.75M entries/s. NOT a reverse-engineered VM rule.
 // Other workloads (notably unrolled callbacks) do not fit this simple model.
-// Strict mode is available for comparison; it counts all entries equally.
 constexpr std::int64_t kChargeScale = 35;
-constexpr std::int64_t kApproxNativeCharge = 8;
+constexpr std::int64_t kNativeCharge = 8;
 
 struct CpuSchedule {
     // Fixed-point accounting in 1/35 logical units, preserving fractions.
@@ -37,8 +36,8 @@ struct CpuSchedule {
     bool exhausted(int turbo) const {
         return gross_scaled >= (TurboBudget(turbo) + credit) * kChargeScale;
     }
-    bool charge(int turbo, bool native = false, bool approximate = true) {
-        gross_scaled += native && approximate ? kApproxNativeCharge : kChargeScale;
+    bool charge(int turbo, bool native = false) {
+        gross_scaled += native ? kNativeCharge : kChargeScale;
         return exhausted(turbo);
     }
     void reset_budget() { gross_scaled = credit = 0; pending_yield = false; }

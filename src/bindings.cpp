@@ -716,8 +716,7 @@ int lua_cd_cycle(lua_State* L) {
         rt->native_watchdog.reset();
         rt->native_watchdog_thread = nullptr;
     }
-    const bool exhausted = cpu->charge(rt->effective_turbo(), !yieldable,
-                                       rt->approximate_native_accounting);
+    const bool exhausted = cpu->charge(rt->effective_turbo(), !yieldable);
     if (rt->stop_script_requested) {
         if (yieldable) return lua_yield(L, 0);
         luaL_error(L, "script stopped");
