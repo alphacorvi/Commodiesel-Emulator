@@ -89,7 +89,7 @@ These are source-build instructions. Prebuilt installers are not provided. The W
 
 Type `help` for shell commands. Try `run pong.lua`, `run demo.lua`, `run music.lua` or `repl`.
 
-Create programs with `make game.lua`, edit them with `edit game.lua`, and execute them with `run game.lua`. Ctrl+C or F10 stops the running program. F11 toggles fullscreen.
+Create programs with `make game.lua`, edit them with `edit game.lua`, and execute them with `run game.lua`. Drag across terminal output or the command input to select text, then press Ctrl+C to copy. Ctrl+Shift+C copies scrollback if nothing is selected. Ctrl+V pastes into the command line without executing it; use Enter to submit. Ctrl+A selects the command or, if empty, the scrollback. Ctrl+C with no selection, Escape or F10 stops a running program. Escape closes the emulator when the shell is idle. In the file editor, Escape opens the exit menu with Exit and Save & Quit; Escape again cancels the menu. The editor supports multiline paste, copy and cut. F11 toggles fullscreen.
 
 Guest files are stored in `fs/`. Keep your own files and `.shellrc` when updating.
 

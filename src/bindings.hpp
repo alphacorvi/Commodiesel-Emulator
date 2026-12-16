@@ -167,6 +167,7 @@ struct Runtime {
     bool audio_dump_enabled{false};
     std::string audio_dump_path;
     std::vector<float> audio_dump_samples;
+    std::vector<float> audio_scratch; // owned by the audio callback
 
     // Virtual filesystem root (absolute path)
     std::string fs_root;

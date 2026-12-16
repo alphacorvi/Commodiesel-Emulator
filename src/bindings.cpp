@@ -702,6 +702,8 @@ void HostInterrupt(lua_State* L, int gc) {
     if ((!cpu || !yieldable) && now - rt->last_host_event_pump_ns >= kHostEventIntervalNs) {
         rt->last_host_event_pump_ns = now;
         PumpHostOnly(*rt);
+        // Selection and resize updates remain visible inside long callbacks.
+        if(rt->terminalDisplay.window)DrawTerminal(*rt);
         if (rt->stop_script_requested) luaL_error(L, "script stopped");
     }
 }
@@ -1031,6 +1033,7 @@ int lua_texture_destroy(lua_State* L) {
     rt->render.vram_used -= tex->pixels.size();
     for (auto& sprite : rt->sprites) {
         if (sprite && sprite->tex == tex) {
+            ClearSpriteCustomTable(L,sprite->id);
             sprite->tex = nullptr;
             sprite->visible = false;
             sprite->id = 0;
@@ -1049,7 +1052,7 @@ int lua_texture_destroy(lua_State* L) {
     return 0;
 }
 
-static Sprite* AcquireSpriteSlot(Runtime* rt) {
+static Sprite* AcquireSpriteSlot(Runtime* rt,lua_State* L) {
     constexpr std::size_t kActiveSpriteLimit = 100;
 
     std::size_t oldestActiveIdx = std::numeric_limits<std::size_t>::max();
@@ -1074,6 +1077,7 @@ static Sprite* AcquireSpriteSlot(Runtime* rt) {
         // Stock Commodiesel removes the oldest sprite when the 100-sprite
         // ceiling is crossed. Invalidate that handle and recycle its slot.
         Sprite* oldest = rt->sprites[oldestActiveIdx].get();
+        ClearSpriteCustomTable(L,oldest->id);
         oldest->tex = nullptr;
         oldest->visible = false;
         oldest->id = 0;
@@ -1121,7 +1125,7 @@ int lua_sprite_new(lua_State* L) {
     if (rt->next_sprite_id <= 0 || rt->next_sprite_id == (std::numeric_limits<int>::max)()) {
         luaL_error(L, "sprite id space exhausted");
     }
-    Sprite* stored = AcquireSpriteSlot(rt);
+    Sprite* stored = AcquireSpriteSlot(rt,L);
     if (!stored) {
         luaL_error(L, "sprite storage exhausted");
     }
@@ -1165,7 +1169,7 @@ int lua_sprite_clone(lua_State* L) {
         luaL_error(L, "sprite id space exhausted");
     }
     const Sprite source = *sp;
-    Sprite* stored = AcquireSpriteSlot(rt);
+    Sprite* stored = AcquireSpriteSlot(rt,L);
     if (!stored) {
         luaL_error(L, "sprite storage exhausted");
     }
@@ -2402,8 +2406,14 @@ void AudioCallback(void* userdata, SDL_AudioStream* stream, int additional_amoun
     (void)total_amount;
     const int samples = additional_amount / static_cast<int>(sizeof(float));
     if (samples <= 0) return;
-    std::vector<float> out(samples);
-    for (int i = 0; i < samples; ++i) {
+    auto& out=rt->audio_scratch;out.resize(static_cast<std::size_t>(samples));
+    const auto& a=rt->audio;
+    const auto silent=[](const AudioChannel& c){return !c.active&&c.gain==0.0;};
+    const bool idle=silent(a.pulse1)&&silent(a.pulse2)&&silent(a.triangle)&&silent(a.noise)&&
+        a.hp1_prev_in==0.0&&a.hp1_prev_out==0.0&&a.hp2_prev_in==0.0&&a.hp2_prev_out==0.0&&
+        a.lp_out==0.0&&a.body_lp==0.0&&a.treble_lp==0.0&&a.noise_tone_lp==0.0&&a.air_lp==0.0;
+    if(idle)std::fill(out.begin(),out.end(),0.0f);
+    else for (int i = 0; i < samples; ++i) {
         // Channel amplitudes tuned for Commodiesel-like balance.
         double p1 = SamplePulse(rt->audio.pulse1, rt->audio.phase_p1, rt->sample_rate) * 15.0;
         double p2 = SamplePulse(rt->audio.pulse2, rt->audio.phase_p2, rt->sample_rate) * 15.0;
@@ -2631,21 +2641,19 @@ void RenderFrame(Runtime& rt) {
 
         // Commodiesel sends changed texture rows rather than uploading the whole
         // framebuffer. Keep the 2048-pixel-per-frame limit shared by every texture.
-        for (int row = 0; row < tex->h; ++row) {
-            if (!tex->dirty_rows[static_cast<std::size_t>(row)]) continue;
-            if (rt.upload_pixels_left < tex->w) break;
-            std::array<std::uint32_t, 8u> upload{};
-            for (int x = 0; x < tex->w; ++x) {
-                const int index = row * tex->w + x;
-                const std::uint8_t paletteIndex = tex->pixels[static_cast<std::size_t>(index)];
-                upload[static_cast<std::size_t>(x)] = PaletteIndexToARGB(paletteIndex);
-            }
-            const SDL_Rect region{0, row, tex->w, 1};
-            if (!SDL_UpdateTexture(tex->gpu, &region, upload.data(), tex->w * static_cast<int>(sizeof(std::uint32_t)))) {
-                return false;
-            }
-            tex->dirty_rows[static_cast<std::size_t>(row)] = 0;
-            rt.upload_pixels_left -= tex->w;
+        std::array<std::uint32_t,8u*128u> upload;
+        for (int row=0;row<tex->h;) {
+            if(!tex->dirty_rows[static_cast<std::size_t>(row)]){++row;continue;}
+            const int budget=rt.upload_pixels_left/tex->w;
+            if(budget<=0)break;
+            int end=row+1;
+            while(end<tex->h&&end-row<budget&&tex->dirty_rows[static_cast<std::size_t>(end)])++end;
+            const int count=(end-row)*tex->w;
+            for(int i=0;i<count;++i)upload[static_cast<std::size_t>(i)]=PaletteIndexToARGB(tex->pixels[static_cast<std::size_t>(row*tex->w+i)]);
+            const SDL_Rect region{0,row,tex->w,end-row};
+            if(!SDL_UpdateTexture(tex->gpu,&region,upload.data(),tex->w*static_cast<int>(sizeof(std::uint32_t))))return false;
+            std::fill(tex->dirty_rows.begin()+row,tex->dirty_rows.begin()+end,0);
+            rt.upload_pixels_left-=count;row=end;
         }
         tex->dirty = std::any_of(tex->dirty_rows.begin(), tex->dirty_rows.end(),
                                  [](std::uint8_t d) { return d != 0; });

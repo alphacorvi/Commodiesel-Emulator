@@ -12,6 +12,7 @@ struct TerminalDisplay {
     std::uint32_t fg = 0, bg = 0, overlayFg = 0, overlayBg = 0;
     SDL_FRect screen{};
     bool blink = false, overlayBlink = false, redraw = true;
+    bool inputDragging = false;
 };
 class TerminalStream : public std::streambuf {
     TerminalModel& model;

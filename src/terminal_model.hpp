@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <utility>
+#include <optional>
 #include <deque>
 #include <string>
 #include <string_view>
@@ -27,17 +28,53 @@ struct TerminalModel {
     std::vector<std::string> history;
     std::deque<std::string> commands;
     int scroll = 0;
+    // Offsets into the unwrapped scrollback; soft wraps never enter copied text.
+    std::optional<std::size_t> outputAnchor, outputEnd, inputAnchor;
+    bool outputDragging = false;
+    std::pair<std::size_t,std::size_t> outputSelection() const {
+        if (!outputAnchor || !outputEnd) return {0,0};
+        return std::minmax(*outputAnchor,*outputEnd);
+    }
+    std::pair<std::size_t,std::size_t> inputSelection() const {
+        return inputAnchor ? std::pair<std::size_t,std::size_t>{std::min(*inputAnchor,cursor),std::max(*inputAnchor,cursor)} : std::pair<std::size_t,std::size_t>{cursor,cursor};
+    }
+    void clearOutputSelection() { outputAnchor.reset(); outputEnd.reset(); outputDragging=false; }
+    bool hasSelection() const { auto [a,b]=outputSelection();auto [c,d]=inputSelection();return a!=b||c!=d; }
+    std::string selectedText() const {
+        auto [a,b]=outputSelection(); if(a!=b)return plainText().substr(a,b-a);
+        auto [c,d]=inputSelection();return input.substr(c,d-c);
+    }
+    void selectAll() {
+        clearOutputSelection(); inputAnchor.reset();
+        if (!input.empty()) {inputAnchor=0;cursor=input.size();}
+        else {outputAnchor=0;outputEnd=plainText().size();}
+        changed();
+    }
+    bool eraseInputSelection() {
+        auto [a,b]=inputSelection();inputAnchor.reset();
+        if(a==b)return false;
+        input.erase(a,b-a);cursor=a;return true;
+    }
+    void moveCursor(std::size_t pos,bool selecting=false) {
+        clearOutputSelection();if(selecting){if(!inputAnchor)inputAnchor=cursor;}else inputAnchor.reset();
+        cursor=std::min(pos,input.size());changed();
+    }
     bool editing = false;
     TerminalEditor editor;
     std::string status;
 
     void changed() { ++revision; }
-    void clear() { lines.assign(1, {}); chars=0; scroll=0; changed(); }
+    void clear() { clearOutputSelection(); lines.assign(1, {}); chars=0; scroll=0; changed(); }
     void trim() {
+        std::size_t removed=0;
         while ((chars > maxChars || lines.size() > 50001) && lines.size()>1) {
-            chars -= lines.front().size()+1; lines.pop_front();
+            const auto n=lines.front().size()+1; removed+=n; chars-=n; lines.pop_front();
         }
-        if (chars > maxChars) { auto& l=lines.front(); l.erase(l.begin(), l.begin()+static_cast<std::ptrdiff_t>(chars-maxChars)); chars=maxChars; }
+        if (chars > maxChars) { auto& l=lines.front(); const auto n=chars-maxChars; l.erase(l.begin(),l.begin()+static_cast<std::ptrdiff_t>(n)); removed+=n; chars=maxChars; }
+        if(removed) {
+            auto adjust=[removed](auto& pos){if(pos)*pos=*pos>removed?*pos-removed:0;};
+            adjust(outputAnchor);adjust(outputEnd);
+        }
     }
     static int hex(char c) {
         if(c>='0'&&c<='9') return c-'0';
@@ -78,8 +115,8 @@ struct TerminalModel {
         else if(static_cast<unsigned char>(c)>=32) { lines.back().push_back({c,colour}); ++chars; }
     }
     // Roblox RichText font tags; preserve nested colours and common escaped entities.
-    static TerminalLine parse(std::string_view s, std::uint32_t base=0, bool rich=true) {
-        TerminalLine out; std::vector<std::uint32_t> stack{base};
+    template<class Emit> static void parseEach(std::string_view s, std::uint32_t base, bool rich, Emit emit) {
+        std::vector<std::uint32_t> stack{base};
         for(std::size_t i=0;i<s.size();) {
             if(rich && s.substr(i,5)=="<font") {
                 auto end=s.find('>',i+5); if(end!=s.npos) {
@@ -93,27 +130,35 @@ struct TerminalModel {
             if(rich && s.substr(i,7)=="</font>" && stack.size()>1) { stack.pop_back(); i+=7; continue; }
             bool entity=false;
             for(auto p: {std::pair<std::string_view,char>{"&lt;",'<'},{"&gt;",'>'},{"&amp;",'&'},{"&quot;",'"'},{"&apos;",'\''}}) {
-                if(rich && s.substr(i,p.first.size())==p.first) { out.push_back({p.second,stack.back()}); i+=p.first.size(); entity=true; break; }
+                if(rich && s.substr(i,p.first.size())==p.first) { emit(TerminalCell{p.second,stack.back()}); i+=p.first.size(); entity=true; break; }
             }
             if(entity) continue;
             unsigned char c=static_cast<unsigned char>(s[i++]);
             if(c>=128) { while(i<s.size()&&(static_cast<unsigned char>(s[i])&0xc0)==0x80) ++i; c='?'; }
-            out.push_back({static_cast<char>(c),stack.back()});
+            emit(TerminalCell{static_cast<char>(c),stack.back()});
         }
+    }
+    static TerminalLine parse(std::string_view s,std::uint32_t base=0,bool rich=true) {
+        TerminalLine out;
+        parseEach(s,base,rich,[&](TerminalCell c){out.push_back(c);});
         return out;
     }
     void append(std::string_view s, bool rich=false, std::uint32_t colour=0) {
-        if(rich) { for(auto c:parse(s,colour)) put(c.ch,c.colour); }
-        else {
-            // Stream and command echo are literal. Retain only bounded recent output.
-            std::size_t count=0;
-            for(char c:s) { put(c,colour); if(++count%4096==0)trim(); }
-        }
-        trim(); scroll=0; changed();
+        const bool hold=scroll>0||outputDragging||hasSelection();
+        const int oldMax=hold?maxScroll():0;
+        std::size_t count=0;
+        auto emit=[&](TerminalCell c){put(c.ch,c.colour);if(++count%4096==0)trim();};
+        if(rich)parseEach(s,colour,true,emit);
+        else for(char c:s)emit({c,colour});
+        trim();
+        if(hold){const int newMax=maxScroll();scroll=std::clamp(scroll+newMax-oldMax,0,newMax);}
+        else scroll=0;
+        changed();
     }
     void print(std::string_view s) { append(s,true); append("\n"); }
     bool setLine(int row, std::string_view s) {
         if(row<1||row>500||s.find_first_of("\r\n")!=s.npos) return false;
+        clearOutputSelection();
         while(lines.size()<static_cast<std::size_t>(row)) { lines.emplace_back(); ++chars; }
         auto& l=lines[static_cast<std::size_t>(row-1)]; chars-=l.size(); l.clear();
         for(auto c:parse(s)) {
@@ -122,19 +167,29 @@ struct TerminalModel {
         }
         chars+=l.size();
         if(static_cast<std::size_t>(row)==lines.size()){lines.emplace_back();++chars;}
-        trim(); changed(); return true;
+        trim(); if(scroll>0)scroll=std::min(scroll,maxScroll()); changed(); return true;
     }
     void insert(std::string_view s) {
         // Commands are UTF-8 bytes; newline submission is handled by paste().
-        if(input.size()+s.size()>20*1024*1024) return;
+        auto [a,b]=inputSelection();
+        if(s.size()>20*1024*1024 || input.size()-(b-a)>20*1024*1024-s.size()) return;
+        clearOutputSelection();eraseInputSelection();
         input.insert(cursor,s); cursor+=s.size(); scroll=0; changed();
     }
-    void left(){ if(cursor) { --cursor; while(cursor&&(static_cast<unsigned char>(input[cursor])&0xc0)==0x80)--cursor; changed(); } }
-    void right(){ if(cursor<input.size()) { ++cursor; while(cursor<input.size()&&(static_cast<unsigned char>(input[cursor])&0xc0)==0x80)++cursor; changed(); } }
-    void backspace(){ auto old=cursor; left(); input.erase(cursor,old-cursor); changed(); }
-    void eraseNext(){ auto old=cursor; right(); input.erase(old,cursor-old); cursor=old; changed(); }
+    void left(bool selecting=false){
+        auto [a,b]=inputSelection();auto p=cursor;
+        if(!selecting&&a!=b)p=a;else if(p){--p;while(p&&(static_cast<unsigned char>(input[p])&0xc0)==0x80)--p;}
+        moveCursor(p,selecting);
+    }
+    void right(bool selecting=false){
+        auto [a,b]=inputSelection();auto p=cursor;
+        if(!selecting&&a!=b)p=b;else if(p<input.size()){++p;while(p<input.size()&&(static_cast<unsigned char>(input[p])&0xc0)==0x80)++p;}
+        moveCursor(p,selecting);
+    }
+    void backspace(){clearOutputSelection();if(!eraseInputSelection()){auto old=cursor;left();input.erase(cursor,old-cursor);}changed();}
+    void eraseNext(){clearOutputSelection();if(!eraseInputSelection()){auto old=cursor;right();input.erase(old,cursor-old);cursor=old;}changed();}
     void submit(){
-        append(prompt+" "+input+"\n"); commands.push_back(input);
+        clearOutputSelection();inputAnchor.reset();append(prompt+" "+input+"\n"); commands.push_back(input);
         if(!editing&&!input.empty()&&input.size()<=4096&&(history.empty()||history.back()!=input)) { history.push_back(input); if(history.size()>256)history.erase(history.begin()); }
         input.clear(); cursor=0; historyPos=history.size(); draft.clear(); changed();
     }
@@ -164,13 +219,23 @@ struct TerminalModel {
     }
     void scrollBy(int amount){scroll=std::clamp(scroll+amount,0,maxScroll());changed();}
     void paste(std::string_view s) { for(std::size_t i=0;i<s.size();) { auto end=s.find_first_of("\r\n",i); if(end==s.npos){insert(s.substr(i));break;} insert(s.substr(i,end-i));submit();i=end+1;if(s[end]=='\r'&&i<s.size()&&s[i]=='\n')++i; } }
+    // Interactive clipboard paste never submits a command implicitly.
+    void pasteClipboard(std::string_view s) {
+        std::string text; text.reserve(std::min(s.size(),std::size_t(20*1024*1024)));
+        if(s.size()>20*1024*1024)return;
+        for(std::size_t i=0;i<s.size();++i){
+            if(s[i]=='\r'||s[i]=='\n'){if(s[i]=='\r'&&i+1<s.size()&&s[i+1]=='\n')++i;text+=' ';}
+            else if(s[i]=='\t')text+=' ';else if(s[i]!='\0')text+=s[i];
+        }
+        insert(text);
+    }
     void browse(int direction) {
         if(history.empty())return;
         if(historyPos==history.size())draft=input;
         if(direction<0&&historyPos>0)--historyPos; else if(direction>0&&historyPos<history.size())++historyPos;
-        input=historyPos==history.size()?draft:history[historyPos];cursor=input.size();changed();
+        clearOutputSelection();inputAnchor.reset();input=historyPos==history.size()?draft:history[historyPos];cursor=input.size();changed();
     }
-    struct PromptView { TerminalLine line; int cursorColumn; int cursorX; };
+    struct PromptView { TerminalLine line; int cursorColumn; int cursorX; std::vector<bool> selected; std::vector<std::size_t> positions; };
     PromptView promptView() const {
         const auto prefix=prompt+" ";
         const auto startByte=cursor>static_cast<std::size_t>(columns)*4?cursor-columns*4:0;
@@ -180,26 +245,61 @@ struct TerminalModel {
         auto pre=parse(head+input.substr(start,cursor-start),0,false);
         auto line=parse(head,0,false);
         auto entered=parse(input.substr(start,std::min(input.size()-start,cursor-start+static_cast<std::size_t>(columns)*4)),0xffc0c0c0u,false);
+        std::vector<bool> selected(line.size(),false);
+        std::vector<std::size_t> positions(line.size(),start);
+        auto [sa,sb]=inputSelection();auto pos=start;
+        for(std::size_t j=0;j<entered.size();++j){positions.push_back(pos);selected.push_back(pos>=sa&&pos<sb);++pos;while(pos<input.size()&&(static_cast<unsigned char>(input[pos])&0xc0)==0x80)++pos;}
+        positions.push_back(pos);
         line.insert(line.end(),entered.begin(),entered.end());
         int used=0; for(const auto& c:pre) used+=TerminalFont::advance(c.ch);
         std::size_t first=0;
         while(first<pre.size()&&used+TerminalFont::cursorWidth>TerminalFont::usable)used-=TerminalFont::advance(pre[first++].ch);
-        if(first)line.erase(line.begin(),line.begin()+static_cast<std::ptrdiff_t>(std::min(first,line.size())));
+        if(first){const auto n=std::min(first,line.size());line.erase(line.begin(),line.begin()+static_cast<std::ptrdiff_t>(n));selected.erase(selected.begin(),selected.begin()+static_cast<std::ptrdiff_t>(n));positions.erase(positions.begin(),positions.begin()+static_cast<std::ptrdiff_t>(n));}
         int drawWidth=0;std::size_t end=0;while(end<line.size()&&drawWidth+TerminalFont::advance(line[end].ch)<=TerminalFont::usable){drawWidth+=TerminalFont::advance(line[end].ch);++end;}line.resize(end);
-        return {std::move(line),static_cast<int>(pre.size()-first),TerminalFont::left+used};
+        selected.resize(end);positions.resize(end+1);return {std::move(line),static_cast<int>(pre.size()-first),TerminalFont::left+used,std::move(selected),std::move(positions)};
     }
-    std::vector<TerminalLine> visible() const {
-        std::vector<TerminalLine> wrapped;
-        for(const auto& l:lines) {
-            if(l.empty())wrapped.emplace_back();
-            for(std::size_t i=0;i<l.size();) {
-                const auto end=wrapEnd(l,i);
-                wrapped.emplace_back(l.begin()+static_cast<std::ptrdiff_t>(i),l.begin()+static_cast<std::ptrdiff_t>(end));i=end;
+    std::size_t inputAt(float x) const {
+        const auto view=promptView();float dx=x*TerminalFont::subpixel-TerminalFont::left;int used=0;std::size_t col=0;
+        for(const auto& c:view.line){const int adv=TerminalFont::advance(c.ch);if(dx<used+adv/2.0f)break;used+=adv;++col;}
+        return view.positions[col];
+    }
+    struct VisibleRow { TerminalLine cells; std::size_t offset; };
+    std::vector<VisibleRow> visibleRows() const {
+        // Most frames need only the newest 26 rows. Walk backward and copy
+        // visible cells only; never allocate a wrapped copy of all scrollback.
+        std::vector<VisibleRow> result;result.reserve(rows-1);
+        std::vector<std::size_t> starts;
+        int skip=scroll;
+        std::size_t offset=chars+1;
+        for(auto it=lines.rbegin();it!=lines.rend()&&result.size()<rows-1;++it){
+            const auto& l=*it;offset-=l.size()+1;
+            starts.clear();starts.push_back(0);
+            for(std::size_t i=0;i<l.size();){i=wrapEnd(l,i);if(i<l.size())starts.push_back(i);}
+            for(std::size_t j=starts.size();j>0&&result.size()<rows-1;--j){
+                if(skip>0){--skip;continue;}
+                const auto a=starts[j-1],b=j<starts.size()?starts[j]:l.size();
+                result.push_back({TerminalLine(l.begin()+static_cast<std::ptrdiff_t>(a),l.begin()+static_cast<std::ptrdiff_t>(b)),offset+a});
             }
         }
-        const auto total=static_cast<int>(wrapped.size());
-        const int end=std::max(0,total-std::min(scroll,std::max(0,total-(rows-1))));
-        const int start=std::max(0,end-(rows-1));
-        return {wrapped.begin()+start,wrapped.begin()+end};
+        std::reverse(result.begin(),result.end());return result;
     }
+    std::vector<TerminalLine> visible() const {
+        std::vector<TerminalLine> result;for(auto& row:visibleRows())result.push_back(std::move(row.cells));return result;
+    }
+    // Same row/column geometry as the raster, including the optional status row.
+    std::optional<std::size_t> outputAt(float x,float y,bool clamp=false) const {
+        using namespace TerminalFont;
+        auto v=visibleRows();const int statusRows=status.empty()?0:1;
+        const int first=std::max(0,static_cast<int>(v.size())-(rows-1-statusRows));
+        if(first>=static_cast<int>(v.size()))return std::nullopt;
+        const float row=(y*subpixel-top)/lineStep-statusRows;
+        if(!clamp&&(row<0||row>=static_cast<int>(v.size())-first))return std::nullopt;
+        if(row<0)return v[first].offset;
+        if(row>=static_cast<int>(v.size())-first)return v.back().offset+v.back().cells.size();
+        const auto& r=v[first+static_cast<int>(row)];float dx=x*subpixel-TerminalFont::left;int used=0;std::size_t col=0;
+        for(const auto& c:r.cells){int adv=advance(c.ch);if(dx<used+adv/2.0f)break;used+=adv;++col;}
+        return r.offset+col;
+    }
+    void beginOutputSelection(std::size_t pos){inputAnchor.reset();outputAnchor=outputEnd=pos;outputDragging=true;changed();}
+    void extendOutputSelection(std::size_t pos){if(outputAnchor){outputEnd=pos;changed();}}
 };

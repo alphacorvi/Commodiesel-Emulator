@@ -12,6 +12,18 @@ std::uint32_t foreground(const Runtime& rt) { return rt.render.textcolour?Palett
 std::uint32_t background(const Runtime& rt,bool overlay) {
     return (!overlay&&rt.render.textbg<=1)?0xff0f0f0fu:(rt.render.textbg?PaletteIndexToARGB(rt.render.textbg):0u);
 }
+// Housing dimensions are fixed in window units, not derived from text scale.
+// Keep the CRT opening independent from the aspect-fitted text raster.
+struct TerminalLayout { SDL_FRect opening, screen; float bevel; };
+TerminalLayout terminalLayout(int w,int h,float density) {
+    const float left=90.0f*density, top=73.0f*density, bottom=119.0f*density;
+    const SDL_FRect opening{left,top,w-2*left,h-top-bottom};
+    if(opening.w<=0||opening.h<=0)return {};
+    const float scale=std::min(opening.w/W,opening.h/H);
+    const SDL_FRect screen{opening.x+(opening.w-W*scale)*.5f,
+                           opening.y+(opening.h-H*scale)*.5f,W*scale,H*scale};
+    return {opening,screen,21.0f*density};
+}
 void fillTexture(Runtime& rt,SDL_Texture* texture,std::uint32_t fg,std::uint32_t bg,bool blink,bool editor=true) {
     const auto pixels=TerminalPixels::raster(rt.terminal,fg,bg,blink,editor);
     SDL_UpdateTexture(texture,nullptr,pixels.data(),W*static_cast<int>(sizeof(std::uint32_t)));
@@ -69,20 +81,24 @@ void DrawTerminal(Runtime& rt) {
     if(!dirty&&!d.redraw)return;
     if(dirty){fillTexture(rt,d.texture,fg,bg,blink);d.revision=rt.terminal.revision;d.fg=fg;d.bg=bg;d.blink=blink;}
     int w=0,h=0;if(!SDL_GetRenderOutputSize(d.renderer,&w,&h)||w<=0||h<=0)return;
-    const float scale=std::min((w-100.0f)/W,(h-135.0f)/H);if(scale<=0)return;
-    const float s=scale>=1?std::floor(scale):scale;
-    // The bezel is outside the fixed text raster; resize only magnifies it.
-    SDL_FRect dst{(w-W*s)*.5f,(h-H*s)*.38f,W*s,H*s};
-    d.screen=dst;
+    int ww=0,wh=0;
+    float density=1.0f;
+    if(SDL_GetWindowSize(d.window,&ww,&wh)&&ww>0&&wh>0)
+        density=std::min(static_cast<float>(w)/ww,static_cast<float>(h)/wh);
+    const auto layout=terminalLayout(w,h,density);
+    if(layout.screen.w<=0||layout.screen.h<=0)return;
+    const auto dst=layout.screen;
+    d.screen=dst; // Mouse input must map to the raster, not its letterbox.
     SDL_SetRenderDrawColor(d.renderer,67,71,82,255);SDL_RenderClear(d.renderer);
-    const float x=dst.x,y=dst.y,r=x+dst.w,b=y+dst.h;
+    const auto& opening=layout.opening;
+    const float x=opening.x,y=opening.y,r=x+opening.w,b=y+opening.h;
     auto quad=[&](SDL_FPoint a,SDL_FPoint bb,SDL_FPoint c,SDL_FPoint dd,SDL_FColor colour) {
         SDL_Vertex vertices[4]{{a,colour,{}},{bb,colour,{}},{c,colour,{}},{dd,colour,{}}};
         const int indices[6]{0,1,2,0,2,3};
         SDL_RenderGeometry(d.renderer,nullptr,vertices,4,indices,6);
     };
     // Beveled CRT housing, with angled dark inner rim and heavier lower housing.
-    const float bevel=std::max(4.0f,std::min(24.0f,s*7));
+    const float bevel=layout.bevel;
     quad({0,0},{static_cast<float>(w),0},{r+bevel,y-bevel},{x-bevel,y-bevel},{.35f,.37f,.41f,1});
     quad({0,0},{x-bevel,y-bevel},{x-bevel,b+bevel},{0,static_cast<float>(h)},{.20f,.23f,.28f,1});
     quad({r+bevel,y-bevel},{static_cast<float>(w),0},{static_cast<float>(w),static_cast<float>(h)},{r+bevel,b+bevel},{.29f,.31f,.35f,1});
@@ -91,6 +107,9 @@ void DrawTerminal(Runtime& rt) {
     quad({x-bevel,y-bevel},{x,y},{x,b},{x-bevel,b+bevel},{.17f,.19f,.22f,1});
     quad({r,y},{r+bevel,y-bevel},{r+bevel,b+bevel},{r,b},{.09f,.10f,.12f,1});
     quad({x,b},{r,b},{r+bevel,b+bevel},{x-bevel,b+bevel},{.34f,.36f,.40f,1});
+    // Any unused area inside the opening is dark, not additional housing.
+    SDL_SetRenderDrawColor(d.renderer,15,15,15,255);
+    SDL_RenderFillRect(d.renderer,&opening);
     SDL_RenderTexture(d.renderer,d.texture,nullptr,&dst);SDL_RenderPresent(d.renderer);d.redraw=false;
 }
 void DrawTerminalOverlay(Runtime& rt,const SDL_FRect& screen) {
@@ -102,15 +121,25 @@ void DrawTerminalOverlay(Runtime& rt,const SDL_FRect& screen) {
     }
     SDL_RenderTexture(rt.renderer,d.overlay,nullptr,&screen);
 }
+// Window coordinates -> fixed logical text raster (also works on HiDPI).
+static bool terminalPoint(TerminalDisplay& d,float x,float y,float& xx,float& yy){
+    int ww=0,wh=0,rw=0,rh=0;
+    if(!SDL_GetWindowSize(d.window,&ww,&wh)||!SDL_GetRenderOutputSize(d.renderer,&rw,&rh)||ww<=0||wh<=0||d.screen.w<=0||d.screen.h<=0)return false;
+    xx=(x*rw/ww-d.screen.x)*W/d.screen.w; yy=(y*rh/wh-d.screen.y)*H/d.screen.h;return true;
+}
 bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
     auto& d=rt.terminalDisplay;if(!d.window)return false;const auto id=SDL_GetWindowID(d.window);auto& m=rt.terminal;
     if(e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED&&e.window.windowID==id){rt.running=false;rt.stop_script_requested=true;return true;}
-    if(e.type>=SDL_EVENT_WINDOW_FIRST&&e.type<=SDL_EVENT_WINDOW_LAST&&e.window.windowID==id){d.redraw=true;return true;}
+    if(e.type>=SDL_EVENT_WINDOW_FIRST&&e.type<=SDL_EVENT_WINDOW_LAST&&e.window.windowID==id){if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST){m.outputDragging=false;d.inputDragging=false;SDL_CaptureMouse(false);}d.redraw=true;return true;}
     if(m.editing&&!rt.headless_console){
         auto& ed=m.editor;using A=TerminalEditor::Action;
         if(e.type==SDL_EVENT_TEXT_INPUT&&e.text.windowID==id){if(!ed.confirm&&e.text.text)ed.insert(e.text.text);m.changed();return true;}
         if(e.type==SDL_EVENT_MOUSE_WHEEL&&e.wheel.windowID==id){if(!ed.confirm)ed.scrollBy(-static_cast<int>(e.wheel.y*3));m.changed();return true;}
+        if(e.type==SDL_EVENT_MOUSE_MOTION&&e.motion.windowID==id&&(e.motion.state&SDL_BUTTON_LMASK)&&!ed.confirm){
+            float xx,yy;if(terminalPoint(d,e.motion.x,e.motion.y,xx,yy)&&xx>=0&&xx<W&&yy>=TerminalEditor::firstY&&yy<H){ed.click(static_cast<int>(xx),static_cast<int>(yy),true);m.changed();}return true;
+        }
         if(e.type==SDL_EVENT_MOUSE_BUTTON_DOWN&&e.button.windowID==id){
+            if(e.button.button!=SDL_BUTTON_LEFT)return true;
             int ww=0,wh=0,rw=0,rh=0;SDL_GetWindowSize(d.window,&ww,&wh);SDL_GetRenderOutputSize(d.renderer,&rw,&rh);
             if(ww>0&&wh>0&&d.screen.w>0&&d.screen.h>0){
                 float xx=(e.button.x*rw/ww-d.screen.x)*W/d.screen.w,yy=(e.button.y*rh/wh-d.screen.y)*H/d.screen.h;
@@ -123,13 +152,18 @@ bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
         if((e.type==SDL_EVENT_KEY_DOWN||e.type==SDL_EVENT_KEY_UP)&&e.key.windowID==id){
             if(e.type==SDL_EVENT_KEY_UP)return true;
             bool ctrl=(e.key.mod&SDL_KMOD_CTRL)!=0,shift=(e.key.mod&SDL_KMOD_SHIFT)!=0;
+            if(e.key.key==SDLK_ESCAPE&&e.key.repeat)return true;
             if(ed.confirm){if(e.key.key==SDLK_ESCAPE)ed.confirm=false;else if(ctrl&&e.key.key=='s')ed.action=A::saveQuit;m.changed();return true;}
             if(ctrl&&e.key.key=='s')ed.action=A::save;
             else if(ctrl&&e.key.key=='a')ed.selectAll();
-            else if(ctrl&&(e.key.key=='c'||e.key.key=='x')){auto text=ed.selected();SDL_SetClipboardText(text.c_str());if(e.key.key=='x')ed.eraseSelection();}
+            else if(ctrl&&(e.key.key=='c'||e.key.key=='x')){
+                auto text=ed.selected();
+                if(!text.empty()){SDL_SetClipboardText(text.c_str());if(e.key.key=='x')ed.eraseSelection();}
+                else if(e.key.key=='c'&&!shift&&!e.key.repeat&&rt.L&&!rt.stop_script_requested){rt.stop_script_requested=true;rt.stop_script_message="stopped";}
+            }
             else if(ctrl&&e.key.key=='v'){if(char* text=SDL_GetClipboardText()){ed.insert(text);SDL_free(text);}}
             else switch(e.key.key){
-                case SDLK_ESCAPE:ed.requestExit();break;
+                case SDLK_ESCAPE:ed.confirm=true;break;
                 case SDLK_RETURN:case SDLK_KP_ENTER:ed.insert("\n");break;case SDLK_TAB:ed.insert("\t");break;
                 case SDLK_BACKSPACE:ed.backspace();break;case SDLK_DELETE:ed.del();break;
                 case SDLK_LEFT:ed.move(ed.prev(ed.cursor),shift);break;case SDLK_RIGHT:ed.move(ed.next(ed.cursor),shift);break;
@@ -142,28 +176,65 @@ bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
             }m.changed();return true;
         }
     }
+    if(e.type==SDL_EVENT_MOUSE_BUTTON_DOWN&&e.button.windowID==id){
+        float x,y;if(!terminalPoint(d,e.button.x,e.button.y,x,y))return true;
+        if(e.button.button==SDL_BUTTON_LEFT){
+            if(x>=0&&x<W&&y>=0&&y<H){
+                if(y>=H-9){m.moveCursor(m.inputAt(x),(SDL_GetModState()&SDL_KMOD_SHIFT)!=0);d.inputDragging=true;}
+                else if(auto pos=m.outputAt(x,y,true)){m.beginOutputSelection(*pos);d.inputDragging=false;}
+                else {m.clearOutputSelection();m.inputAnchor.reset();m.changed();}
+                if(m.outputDragging||d.inputDragging)SDL_CaptureMouse(true);
+            }
+        }
+        return true;
+    }
+    if(e.type==SDL_EVENT_MOUSE_MOTION&&e.motion.windowID==id&&(m.outputDragging||d.inputDragging)){
+        float x,y;if(terminalPoint(d,e.motion.x,e.motion.y,x,y)){
+            if(d.inputDragging)m.moveCursor(m.inputAt(x),true);
+            else if(auto pos=m.outputAt(x,y,true))m.extendOutputSelection(*pos);
+        }
+        return true;
+    }
+    if(e.type==SDL_EVENT_MOUSE_BUTTON_UP&&e.button.windowID==id&&e.button.button==SDL_BUTTON_LEFT){
+        float x,y;if(terminalPoint(d,e.button.x,e.button.y,x,y)){
+            if(d.inputDragging)m.moveCursor(m.inputAt(x),true);
+            else if(m.outputDragging)if(auto pos=m.outputAt(x,y,true))m.extendOutputSelection(*pos);
+        }
+        m.outputDragging=false;d.inputDragging=false;SDL_CaptureMouse(false);
+        return true;
+    }
     if(e.type==SDL_EVENT_TEXT_INPUT&&e.text.windowID==id){if(e.text.text)m.insert(e.text.text);return true;}
     if(e.type==SDL_EVENT_MOUSE_WHEEL&&e.wheel.windowID==id){m.scrollBy(static_cast<int>(e.wheel.y*3));return true;}
     if((e.type!=SDL_EVENT_KEY_DOWN&&e.type!=SDL_EVENT_KEY_UP)||e.key.windowID!=id)return false;
     if(e.type==SDL_EVENT_KEY_UP)return true;
-    const bool ctrl=(e.key.mod&SDL_KMOD_CTRL)!=0;
+    const bool ctrl=(e.key.mod&SDL_KMOD_CTRL)!=0, shift=(e.key.mod&SDL_KMOD_SHIFT)!=0;
+    auto copy=[&](bool all=false){const auto text=all?m.plainText():m.selectedText();SDL_SetClipboardText(text.c_str());};
     if(ctrl&&e.key.key=='c') {
-        if(e.key.mod&SDL_KMOD_SHIFT) { const auto text=m.plainText();SDL_SetClipboardText(text.c_str()); }
-        else if(rt.L){rt.stop_script_requested=true;rt.stop_script_message="stopped";}
-        else {const auto text=m.input.empty()?m.plainText():m.input;SDL_SetClipboardText(text.c_str());}
+        if(m.hasSelection())copy();
+        else if(shift)copy(true);
+        else if(!e.key.repeat&&rt.L&&!rt.stop_script_requested){rt.stop_script_requested=true;rt.stop_script_message="stopped";}
         return true;
     }
-    if(ctrl&&e.key.key=='v'){if(char* text=SDL_GetClipboardText()){m.paste(text);SDL_free(text);}return true;}
-    if(ctrl&&e.key.key=='a'){m.cursor=0;m.changed();return true;}
+    if(ctrl&&e.key.key=='v'){if(char* text=SDL_GetClipboardText()){m.pasteClipboard(text);SDL_free(text);}return true;}
+    if(ctrl&&e.key.key=='a'){m.selectAll();return true;}
+    if(ctrl&&e.key.key=='x'){auto [a,b]=m.inputSelection();if(a!=b){copy();m.eraseInputSelection();m.changed();}return true;}
+    if(e.key.key==SDLK_ESCAPE){
+        // A held Escape must not close the shell after stopping a script.
+        if(e.key.repeat)return true;
+        m.clearOutputSelection();m.inputAnchor.reset();m.changed();
+        if(rt.L){if(!rt.stop_script_requested){rt.stop_script_requested=true;rt.stop_script_message="stopped";}}
+        else rt.running=false;
+        return true;
+    }
     switch(e.key.key){
     case SDLK_RETURN:case SDLK_KP_ENTER:m.submit();break;
     case SDLK_BACKSPACE:m.backspace();break;case SDLK_DELETE:m.eraseNext();break;
-    case SDLK_LEFT:m.left();break;case SDLK_RIGHT:m.right();break;
-    case SDLK_HOME:m.cursor=0;m.changed();break;case SDLK_END:m.cursor=m.input.size();m.changed();break;
+    case SDLK_LEFT:m.left(shift);break;case SDLK_RIGHT:m.right(shift);break;
+    case SDLK_HOME:m.moveCursor(0,shift);break;case SDLK_END:m.moveCursor(m.input.size(),shift);break;
     case SDLK_UP:if(!m.editing)m.browse(-1);break;case SDLK_DOWN:if(!m.editing)m.browse(1);break;
     case SDLK_PAGEUP:m.scrollBy(TerminalModel::rows-1);break;
     case SDLK_PAGEDOWN:m.scrollBy(1-TerminalModel::rows);break;
-    case SDLK_F10:if(rt.L){rt.stop_script_requested=true;rt.stop_script_message="stopped";}break;
+    case SDLK_F10:if(rt.L&&!rt.stop_script_requested){rt.stop_script_requested=true;rt.stop_script_message="stopped";}break;
     case SDLK_F11:SDL_SetWindowFullscreen(d.window,(SDL_GetWindowFlags(d.window)&SDL_WINDOW_FULLSCREEN)==0);break;
     default:break;
     }return true;

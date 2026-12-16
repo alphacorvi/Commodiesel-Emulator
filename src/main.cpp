@@ -36,6 +36,9 @@
 #include <vector>
 
 #include "Luau/Compiler.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 static void PrintLuaError(lua_State* thread, std::string_view fallback, bool runtime=false) {
     if(runtime) std::cerr << "Error occured at runtime: ";
@@ -300,6 +303,7 @@ static SDL_Point DefaultWindowSize(const Runtime& rt) {
 }
 
 static void ResetRuntime(Runtime& rt) {
+    rt.draw_scratch.clear();
     rt.textures.clear();
     rt.sprites.clear();
     rt.next_texture_id = 1;
@@ -363,6 +367,10 @@ static void StopActiveScript(Runtime& rt, const std::string& reason = {}) {
     // Lua registry references, textures, sprites, callbacks, tasks, audio, and
     // framebuffer state are all owned by the script that just stopped.
     ResetRuntime(rt);
+#if defined(__GLIBC__)
+    // Return unused allocator pages after a large cartridge has been closed.
+    malloc_trim(0);
+#endif
 }
 
 static void ContainHostException(Runtime& rt, const char* detail) noexcept {
@@ -454,6 +462,9 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
     rt.render.textbg=0; // default transparent program text overlay; shell colour restored on stop
     rt.L = luaL_newstate();
     if (!rt.L) return false;
+    // Bound automatic GC growth more closely for large cartridges, without
+    // forcing full collections or imposing a new guest-visible memory cap.
+    lua_gc(rt.L,LUA_GCSETGOAL,150);
     rt.script_name=path.filename().string();
     rt.tasks.reserve(7); // keep active task CPU pointers stable during spawn/delay
     RegisterBindings(rt);
@@ -573,12 +584,14 @@ static void ShellLoop(Runtime& rt) {
         // Keep display, explicit waits and task scheduling at 60 Hz in both speed modes.
         Uint64 nowPc = SDL_GetPerformanceCounter();
         if (nowPc < nextTick) {
-            Uint64 remainCounts = nextTick - nowPc;
-            Uint32 remainMs = static_cast<Uint32>((remainCounts * 1000ULL) / perfFreq);
-            if (remainMs > 0) SDL_Delay(remainMs);
-            while (SDL_GetPerformanceCounter() < nextTick) {
-                SDL_Delay(0);
-            }
+            // Sleep to the next deadline instead of burning a core in Delay(0).
+            // Recheck on early wake, preserving the nominal 60Hz scheduler.
+            do {
+                const Uint64 remainCounts=nextTick-nowPc;
+                const Uint64 ns=static_cast<Uint64>(static_cast<double>(remainCounts)*1e9/static_cast<double>(perfFreq));
+                SDL_DelayNS(std::max<Uint64>(1,ns));
+                nowPc=SDL_GetPerformanceCounter();
+            } while(nowPc<nextTick);
         }
         Uint64 frameStartPc = SDL_GetPerformanceCounter();
         nextTick += tickCounts;

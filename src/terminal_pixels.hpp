@@ -44,7 +44,7 @@ inline std::vector<std::uint32_t> editorRaster(const TerminalEditor& e,bool blin
     constexpr std::uint32_t bg=0xff0f0f0fu,white=0xffeeeeeeu,red=0xffff1616u;
     std::vector<std::uint32_t> p(W*H,bg);
     button(p,207,0,45,17,"exit",red);button(p,255,0,45,17,"save",green);
-    auto rows=e.rows();const auto selected=e.selection();
+    const auto& rows=e.rows();const auto selected=e.selection();
     for(int r=0;r<TerminalEditor::visibleRows&&e.scroll+r<static_cast<int>(rows.size());++r){
         const auto row=rows[e.scroll+r];int y=TerminalEditor::firstY*subpixel+r*lineStep,x=left;
         for(auto i=row.start;i<row.end;i=e.next(i)){
@@ -63,13 +63,22 @@ inline std::vector<std::uint32_t> raster(const TerminalModel& model,std::uint32_
     if(includeEditor&&model.editing)return editorRaster(model.editor,blink);
     using namespace TerminalFont;
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(W*H),bg);
-    const auto visible=model.visible();
+    const auto visible=model.visibleRows();
     const int statusRows=model.status.empty()?0:1;
     if(statusRows)rasterLine(pixels,TerminalModel::parse(model.status,0,false),top,fg);
     const int first=std::max(0,static_cast<int>(visible.size())-(TerminalModel::rows-1-statusRows));
-    for(int row=first;row<static_cast<int>(visible.size());++row)rasterLine(pixels,visible[row],top+(row-first+statusRows)*lineStep,fg);
+    const auto [sa,sb]=model.outputSelection();
+    for(int row=first;row<static_cast<int>(visible.size());++row){
+        const auto& r=visible[row];const int y=top+(row-first+statusRows)*lineStep;int x=left;
+        for(std::size_t i=0;i<r.cells.size();++i){const int adv=advance(r.cells[i].ch);
+            if(includeEditor&&r.offset+i>=sa&&r.offset+i<sb)rect(pixels,x/subpixel,y/subpixel,adv/subpixel,8,0xff35516au);
+            x+=adv;
+        }
+        rasterLine(pixels,r.cells,y,fg);
+    }
     const auto view=model.promptView();
     constexpr int promptY=(H-6)*subpixel;
+    if(includeEditor){int x=left;for(std::size_t i=0;i<view.line.size();++i){int adv=advance(view.line[i].ch);if(view.selected[i])rect(pixels,x/subpixel,promptY/subpixel,adv/subpixel,6,0xff35516au);x+=adv;}}
     rasterLine(pixels,view.line,promptY,fg);
     if(blink) {
         const int x=view.cursorX/subpixel,y=H-2;
