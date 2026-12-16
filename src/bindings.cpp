@@ -293,6 +293,14 @@ int lua_load_source(lua_State* L) {
     size_t size = 0;
     if (lua_type(L, 1) != LUA_TSTRING) return RawError(L, "load expects a string of code");
     const char* source = lua_tolstring(L, 1, &size);
+    // Match the observed guest load() limit in bytes, not Unicode code points.
+    // Check the original source before instrumentation or compiler allocations.
+    constexpr std::size_t kMaxLoadSourceBytes = 1'000'000;
+    if (size > kMaxLoadSourceBytes) {
+        lua_pushnil(L);
+        lua_pushstring(L, "load source exceeds 1000000 byte limit");
+        return 2;
+    }
     const char* name = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "load";
     try {
         Luau::CompileOptions opts;
@@ -643,6 +651,10 @@ void PumpHostOnly(Runtime& rt) {
         }
         if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) continue;
         if(!rt.window || event.key.windowID!=SDL_GetWindowID(rt.window)) continue;
+        if(event.key.key==SDLK_ESCAPE){
+            if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat){RequestScriptStop(&rt,"stopped");break;}
+            continue;
+        }
         if (event.type == SDL_EVENT_KEY_DOWN &&
             (event.key.key == SDLK_F10 ||
              (event.key.key == 'c' && (event.key.mod & SDL_KMOD_CTRL)))) {
@@ -654,7 +666,7 @@ void PumpHostOnly(Runtime& rt) {
 }
 
 // Luau 0.747 invokes this hook at VM safepoints, even with uninstrumented
-// source. Do not yield/error from GC or cross a native C/metamethod boundary.
+// source. Do not interrupt GC or yield across a native C/metamethod boundary.
 // Only the SDL/main thread accesses the VM and runtime graphics state.
 void HostInterrupt(lua_State* L, int gc) {
     if (gc >= 0) return;
@@ -665,13 +677,6 @@ void HostInterrupt(lua_State* L, int gc) {
         if (cpu && lua_isyieldable(L)) { lua_yield(L, 0); return; }
         luaL_error(L, "script stopped");
         return;
-    }
-    // Reset the timer as soon as a yieldable boundary is seen. Otherwise
-    // unrelated short native calls could be mistaken for one long callback.
-    if (rt->native_watchdog.active &&
-        (rt->native_watchdog_thread != L || lua_isyieldable(L))) {
-        rt->native_watchdog.reset();
-        rt->native_watchdog_thread = nullptr;
     }
     if (cpu && cpu->pending_yield && lua_isyieldable(L)) {
         if (cpu->exhausted(rt->effective_turbo())) {
@@ -684,14 +689,9 @@ void HostInterrupt(lua_State* L, int gc) {
     if ((++rt->interrupt_samples & kInterruptSampleMask) != 0) return;
     const auto now = SDL_GetTicksNS();
     const bool yieldable = lua_isyieldable(L) != 0;
-    if (!yieldable) {
-        rt->native_watchdog_thread = L;
-        if (rt->native_watchdog.observe(now, true)) {
-            RequestScriptStop(rt, "non-yieldable Lua callback exceeded host watchdog (250 ms)");
-            luaL_error(L, "non-yieldable Lua callback exceeded host watchdog (250 ms)");
-            return;
-        }
-    }
+    // Native callbacks may run longer than a host quantum. Do not turn a
+    // wall-clock delay into a guest error; defer suspension to a yieldable
+    // safepoint. Host event pumping below still permits explicit cancellation.
     if (cpu && cpu->time_exhausted(now) && yieldable) {
         cpu->host_yield();
         lua_yield(L, 0);
@@ -712,10 +712,6 @@ int lua_cd_cycle(lua_State* L) {
     auto* cpu = CurrentCpu(rt, L);
     if (!cpu || rt->fullspeed_luau) return 0;
     const bool yieldable = lua_isyieldable(L) != 0;
-    if (yieldable && rt->native_watchdog.active) {
-        rt->native_watchdog.reset();
-        rt->native_watchdog_thread = nullptr;
-    }
     const bool exhausted = cpu->charge(rt->effective_turbo(), !yieldable);
     if (rt->stop_script_requested) {
         if (yieldable) return lua_yield(L, 0);
@@ -2488,6 +2484,10 @@ void PumpEvents(Runtime& rt) {
         } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
             if(!rt.window || e.key.windowID!=SDL_GetWindowID(rt.window)) continue;
             bool pressed = (e.type == SDL_EVENT_KEY_DOWN);
+            if(e.key.key==SDLK_ESCAPE){
+                if(pressed&&!e.key.repeat)RequestScriptStop(&rt,"stopped");
+                continue;
+            }
             if (pressed && (e.key.key == SDLK_F10 ||
                             (e.key.key == 'c' && (e.key.mod & SDL_KMOD_CTRL)))) {
                 RequestScriptStop(&rt, "stopped");
@@ -2510,7 +2510,6 @@ void PumpEvents(Runtime& rt) {
                 case 'g': kc = KC_G; break;
                 case 'h': kc = KC_H; break;
                 case 'e': kc = KC_E; break;
-                case SDLK_ESCAPE: kc = KC_Escape; break;
                 case 'l': kc = KC_L; break;
                 case 'i': kc = KC_I; break;
                 case 'k': kc = KC_K; break;

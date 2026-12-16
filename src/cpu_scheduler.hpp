@@ -10,7 +10,6 @@ constexpr int kSchedulerHz = 60;
 constexpr std::uint64_t kHostSliceNs = 1'000'000; // host fairness only
 constexpr std::uint64_t kHostEventIntervalNs = 16'000'000;
 constexpr unsigned kInterruptSampleMask = 255;
-constexpr std::uint64_t kNativeWatchdogNs = 250'000'000; // LOCAL safety policy; not a measured device constant
 constexpr std::int64_t TurboBudget(int turbo) { return std::int64_t(turbo) * 1000; }
 
 // Approximate fit to sustained simple native-callback loops at Turbo 60:
@@ -61,19 +60,5 @@ struct CpuSchedule {
     }
     bool ready(std::uint64_t now, std::uint64_t tick) const {
         return tick >= next_tick && (!waiting || now >= wake_ns);
-    }
-};
-
-// Keep watchdog state independent of Turbo and of logical budget accounting.
-// The VM samples this at safepoints; native C routines without safepoints
-// cannot be interrupted by it.
-struct NativeWatchdog {
-    std::uint64_t start_ns = 0;
-    bool active = false;
-    void reset() { active = false; start_ns = 0; }
-    bool observe(std::uint64_t now, bool nonyieldable) {
-        if (!nonyieldable) { reset(); return false; }
-        if (!active) { active = true; start_ns = now; return false; }
-        return now - start_ns >= kNativeWatchdogNs;
     }
 };

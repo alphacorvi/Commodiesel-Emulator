@@ -134,8 +134,6 @@ struct Runtime {
     bool fullspeed_luau{false}; // no logical CPU limit; host preemption still enabled
     int turbo{kTurboDefault}; // selected value
     int effective_turbo() const { return turbo; }
-    NativeWatchdog native_watchdog;
-    lua_State* native_watchdog_thread{nullptr};
     unsigned interrupt_samples{0};
     std::uint64_t last_host_event_pump_ns{0};
     std::deque<SDL_Event> deferred_keyboard_events; // replay only outside active Lua calls

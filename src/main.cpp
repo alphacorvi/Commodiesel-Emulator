@@ -328,8 +328,6 @@ static void ResetRuntime(Runtime& rt) {
     rt.last_host_event_pump_ns = 0;
     rt.deferred_keyboard_events.clear();
     rt.interrupt_samples = 0;
-    rt.native_watchdog.reset();
-    rt.native_watchdog_thread = nullptr;
     rt.stop_script_requested = false;
     rt.stop_script_message.clear();
 
@@ -353,7 +351,9 @@ static void ResetRuntime(Runtime& rt) {
 }
 
 static void StopActiveScript(Runtime& rt, const std::string& reason = {}) {
-    if (!reason.empty()) {
+    if (reason == "stopped") {
+        if(rt.L)std::cout << "ended program '" << rt.script_name << "'\n";
+    } else if (!reason.empty()) {
         std::cerr << reason << "\n";
     }
     if (rt.L) {
@@ -432,8 +432,6 @@ static int ResumeScheduled(Runtime& rt, lua_State* thread, CpuSchedule& cpu, int
     }
     cpu.begin_slice(now);
     rt.interrupt_samples = 0;
-    rt.native_watchdog.reset();
-    rt.native_watchdog_thread = nullptr;
     rt.active_thread = thread;
     rt.active_cpu = &cpu;
     const int status = lua_resume(thread, nullptr, nargs);
@@ -673,7 +671,7 @@ static void ShellLoop(Runtime& rt) {
                     rt.script_thread_ref = LUA_NOREF;
                     rt.script_thread = nullptr;
                     rt.script_cpu = {};
-                } else if (status != LUA_YIELD) {
+                } else if (status != LUA_YIELD && !rt.stop_script_requested) {
                     PrintLuaError(rt.script_thread, "script runtime error (non-string)", true);
                     StopActiveScript(rt);
                 }
