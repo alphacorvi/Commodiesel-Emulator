@@ -2,8 +2,18 @@
 #include "bindings.hpp"
 #include "cpu_instrument.hpp"
 #include "file_utils.hpp"
+#include "file_metadata.hpp"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -14,6 +24,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <map>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -26,7 +37,8 @@
 
 #include "Luau/Compiler.h"
 
-static void PrintLuaError(lua_State* thread, std::string_view fallback) {
+static void PrintLuaError(lua_State* thread, std::string_view fallback, bool runtime=false) {
+    if(runtime) std::cerr << "Error occured at runtime: ";
     size_t length = 0;
     const char* message = luaL_tolstring(thread, -1, &length);
     if (message) {
@@ -37,6 +49,7 @@ static void PrintLuaError(lua_State* thread, std::string_view fallback) {
     }
     lua_pop(thread, 1);
 
+    if(runtime) return;
     const char* trace = lua_debugtrace(thread);
     if (trace && *trace) {
         std::cerr << trace << '\n';
@@ -97,30 +110,37 @@ static bool WriteMonoWav16(const std::filesystem::path& path, const std::vector<
     return true;
 }
 
-static bool LaunchExternalEditor(const std::filesystem::path& path) {
-#ifdef _WIN32
-    std::string cmd = "notepad \"" + path.string() + "\"";
-    int rc = std::system(cmd.c_str());
-    return rc == 0;
-#else
-    (void)path;
-    return false;
-#endif
+static std::optional<std::filesystem::path> ShellPath(const Runtime& rt,const std::string& name) {
+    if(name.empty())return std::nullopt;
+    std::string rel=name.front()=='/'?name.substr(1):rt.fs_dir.substr(1)+"/"+name;
+    while(!rel.empty()&&rel.front()=='/')rel.erase(rel.begin());
+    return ResolvePathWithinRoot(rt.fs_root,rel.empty()?".":rel);
 }
-
+static std::string ShellExpand(const Runtime& rt,std::string_view s){
+    std::string out;
+    for(std::size_t i=0;i<s.size();){if(s[i]!='$'){out+=s[i++];continue;}++i;if(i<s.size()&&s[i]=='$'){out+='$';++i;continue;}
+        std::string k;if(i<s.size()&&s[i]=='{'){auto end=s.find('}',i+1);if(end==s.npos){out+='$';continue;}k=s.substr(i+1,end-i-1);i=end+1;}
+        else{auto start=i;while(i<s.size()&&(std::isalnum(static_cast<unsigned char>(s[i]))||s[i]=='_'))++i;k=s.substr(start,i-start);}
+        if(k.empty()){out+='$';continue;}for(char& c:k)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if(k=="DIR")out+=rt.fs_dir;else if(k=="USER")out+="admin";else if(auto it=rt.shell_env.find(k);it!=rt.shell_env.end())out+=it->second;
+    }return out;
+}
+static void QueueSource(Runtime& rt,const std::string& contents){
+    std::istringstream in(contents);std::vector<std::string> lines;std::string line;
+    while(std::getline(in,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();auto i=line.find_first_not_of(" \t");if(i!=line.npos&&line[i]!='#')lines.push_back(line.substr(i));}
+    for(auto it=lines.rbegin();it!=lines.rend();++it)rt.terminal.commands.push_front(*it);
+}
+static bool IsShellRc(const Runtime& rt,const std::filesystem::path& p){return p==std::filesystem::weakly_canonical(std::filesystem::path(rt.fs_root)/".shellrc");}
+static bool SaveShellFile(Runtime& rt,const std::filesystem::path& p,const std::string& value){if(!FileMetadata::write(rt.fs_root,p,value))return false;if(IsShellRc(rt,p))QueueSource(rt,value);return true;}
 static void PrintBanner() {
-    // Set terminal text to green
-    std::cout << "\x1b[32m";
     std::cout << "system check: success\n\n";
     std::cout << "shell version 0.1\n\n";
     std::cout << "basic commands:\n";
     std::cout << "help -// list all builtin commands\n";
     std::cout << "echo -// write arguments to the output\n";
-    std::cout << "list -// list files\n";
+    std::cout << "list -// list files, folders end with / [folder]\n";
     std::cout << "read -// write file contents to output [filename]\n";
     std::cout << "make -// create a new file [filename -c contents]\n\n";
-    // Leave colour green for all subsequent output (matches desired styling)
-    std::cout << "shell:/> ";
     std::cout.flush();
 }
 
@@ -177,17 +197,19 @@ static void EnsureFsRoot(Runtime& rt) {
 struct ShellResolution {
     int width = 100;
     int height = 82;
-    bool fullspeed = false;
+    std::uint8_t textcolour=0, textbg=1, graphicsbg=0;
+    bool approximate_native_accounting = true;
     bool fullspeed_luau = false;
     bool unlimited_vram = false;
     std::size_t vram_kb = 16;
+    std::map<std::string,std::string> env;
 };
 
 static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& fsRoot) {
     const auto config = fsRoot / ".shellrc";
     if (!std::filesystem::exists(config)) {
         std::ofstream out(config);
-        if (out) out << "# Commodiesel shell configuration\nset RESOLUTION 100x82\nset FULLSPEED off\nset FULLSPEED_LUAU off\nset VRAM 16KB\n";
+        if (out) out << "# shell settings. saving this file runs it, so does 'source .shellrc'\n# one command per line, lines starting with # are skipped. some ideas:\n# set PROMPT $DIR $\n# set STATUS my computer\n# set TEXTCOLOUR 0x30\n# alias ll list /bin\n# alias again run game.lua\n";
     }
     ShellResolution resolution;
     std::ifstream in(config);
@@ -199,8 +221,27 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
         std::string command, key, value;
         if (!(words >> command >> key >> value)) continue;
         if (command != "set") continue;
-        if (key == "FULLSPEED" || key == "FULLSPEED_LUAU") {
-            bool& enabled = key == "FULLSPEED" ? resolution.fullspeed : resolution.fullspeed_luau;
+        if(key=="PROMPT"||key=="STATUS"||key=="PATH"){std::string tail;std::getline(words,tail);resolution.env[key]=value+tail;continue;}
+        if (key == "TEXTCOLOUR" || key == "TEXTBG" || key == "GRAPHICSBG") {
+            try {
+                std::size_t used=0; int colour=std::stoi(value,&used,0);
+                if (used!=value.size() || colour<0 || colour>255) throw std::out_of_range("palette");
+                (key=="TEXTCOLOUR" ? resolution.textcolour : key=="TEXTBG" ? resolution.textbg : resolution.graphicsbg)=static_cast<std::uint8_t>(colour);
+            } catch (...) { std::cerr << "Ignoring invalid palette index " << value << '\n'; }
+            continue;
+        }
+        if (key == "FULLSPEED") {
+            // Legacy option intentionally retired; it must not override Turbo or device pacing.
+            continue;
+        }
+        if (key == "CALLBACK_ACCOUNTING") {
+            if (value == "approx") resolution.approximate_native_accounting = true;
+            else if (value == "strict") resolution.approximate_native_accounting = false;
+            else std::cerr << "Ignoring invalid CALLBACK_ACCOUNTING: " << value << '\n';
+            continue;
+        }
+        if (key == "FULLSPEED_LUAU") {
+            bool& enabled = resolution.fullspeed_luau;
             if (value == "1" || value == "on" || value == "true") enabled = true;
             else if (value == "0" || value == "off" || value == "false") enabled = false;
             else std::cerr << "Ignoring invalid .shellrc " << key << ": " << value << '\n';
@@ -271,6 +312,7 @@ static void ResetRuntime(Runtime& rt) {
     rt.next_texture_id = 1;
     rt.next_sprite_id = 1;
     rt.render = RenderState{};
+    rt.script_name.clear();
     rt.control_callbacks.clear();
     rt.gpio_callbacks.clear();
     rt.gpio_voltage.assign(10, 0.0);
@@ -293,6 +335,8 @@ static void ResetRuntime(Runtime& rt) {
     rt.last_host_event_pump_ns = 0;
     rt.deferred_keyboard_events.clear();
     rt.interrupt_samples = 0;
+    rt.native_watchdog.reset();
+    rt.native_watchdog_thread = nullptr;
     rt.stop_script_requested = false;
     rt.stop_script_message.clear();
 
@@ -300,22 +344,19 @@ static void ResetRuntime(Runtime& rt) {
     // Keep the shell/user-selected turbo across program changes.
     rt.frame_index = 0;
     rt.upload_pixels_left = 0;
-    SDL_Texture* replacement = nullptr;
-    if (rt.renderer) {
-        replacement =
-            SDL_CreateTexture(rt.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, rt.fb_width, rt.fb_height);
-    }
-    if (replacement) {
-        SDL_SetTextureScaleMode(replacement, SDL_SCALEMODE_NEAREST);
-        SDL_Texture* previous = rt.framebuf;
-        rt.framebuf = replacement;
-        // Resolution comes from fs/.shellrc and survives script resets.
-        if (rt.window) {
-            const SDL_Point size = DefaultWindowSize(rt);
-            SDL_SetWindowSize(rt.window, size.x, size.y);
-        }
-        if (previous) SDL_DestroyTexture(previous);
-    }
+    DropTerminalOverlay(rt);
+    if (rt.framebuf) SDL_DestroyTexture(rt.framebuf);
+    if (rt.renderer) SDL_DestroyRenderer(rt.renderer);
+    if (rt.window) SDL_DestroyWindow(rt.window);
+    rt.framebuf=nullptr; rt.renderer=nullptr; rt.window=nullptr;
+    rt.graphics_requested=false;
+    rt.render.textcolour=rt.shell_textcolour;
+    rt.render.textbg=rt.shell_textbg;
+    rt.render.graphicsbg=rt.shell_graphicsbg;
+    rt.input_waiter=nullptr;rt.input_reply_ready=false;rt.input_reply.clear();
+    if(!rt.terminal.editing)rt.terminal.prompt="shell:"+rt.fs_dir+">";
+    rt.terminal.changed();
+
 }
 
 static void StopActiveScript(Runtime& rt, const std::string& reason = {}) {
@@ -365,8 +406,8 @@ static void ApplyWindowScale(Runtime& rt, int scale) {
 }
 
 static void ToggleFullscreen(Runtime& rt, bool enable) {
-    if (!rt.window) return;
-    SDL_SetWindowFullscreen(rt.window, enable);
+    SDL_Window* window=rt.window?rt.window:rt.terminalDisplay.window;
+    if(window) SDL_SetWindowFullscreen(window,enable);
 }
 
 static void PushArguments(lua_State* L, const std::vector<std::string>& args) {
@@ -390,8 +431,16 @@ static int ResumeScheduled(Runtime& rt, lua_State* thread, CpuSchedule& cpu, int
         cpu.waiting = false;
         cpu.return_elapsed = false;
     }
+    if(rt.input_waiter==thread && rt.input_reply_ready) {
+        lua_pushlstring(thread,rt.input_reply.data(),rt.input_reply.size());
+        lua_pushstring(thread,"local"); nargs+=2;
+        rt.input_waiter=nullptr;rt.input_reply_ready=false;rt.input_reply.clear();
+        rt.terminal.prompt="shell:"+rt.fs_dir+">";rt.terminal.changed();
+    }
     cpu.begin_slice(now);
     rt.interrupt_samples = 0;
+    rt.native_watchdog.reset();
+    rt.native_watchdog_thread = nullptr;
     rt.active_thread = thread;
     rt.active_cpu = &cpu;
     const int status = lua_resume(thread, nullptr, nargs);
@@ -411,8 +460,10 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
         std::cerr << "Unable to open " << path << "\n";
         return false;
     }
+    rt.render.textbg=0; // default transparent program text overlay; shell colour restored on stop
     rt.L = luaL_newstate();
     if (!rt.L) return false;
+    rt.script_name=path.filename().string();
     rt.tasks.reserve(7); // keep active task CPU pointers stable during spawn/delay
     RegisterBindings(rt);
     PushArguments(rt.L, args);
@@ -447,6 +498,39 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
     return true;
 }
 
+static bool OpenGraphics(Runtime& rt) {
+    if(rt.window) return true;
+    const SDL_Point initialWindowSize = DefaultWindowSize(rt);
+    rt.window = SDL_CreateWindow("Commodiesel - Graphics", initialWindowSize.x, initialWindowSize.y,
+                                 SDL_WINDOW_RESIZABLE);
+    if (!rt.window) {
+        std::cerr << "SDL window failed: " << SDL_GetError() << "\n";
+        return false;
+    }
+    rt.renderer = SDL_CreateRenderer(rt.window, nullptr);
+    if (!rt.renderer) {
+        std::cerr << "SDL renderer accel failed, retrying software: " << SDL_GetError() << "\n";
+        rt.renderer = SDL_CreateRenderer(rt.window, "software");
+    }
+    if (!rt.renderer) {
+        std::cerr << "SDL renderer failed: " << SDL_GetError() << "\n";
+        SDL_DestroyWindow(rt.window); rt.window=nullptr;
+        return false;
+    }
+    // The emulated display cap is controlled by the resolution formula, never VSync.
+    SDL_SetRenderVSync(rt.renderer, 0);
+    rt.framebuf = SDL_CreateTexture(rt.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, rt.fb_width,
+                                    rt.fb_height);
+    if (rt.framebuf) SDL_SetTextureScaleMode(rt.framebuf, SDL_SCALEMODE_NEAREST);
+    if (!rt.framebuf) {
+        std::cerr << "SDL texture failed: " << SDL_GetError() << "\n";
+        SDL_DestroyRenderer(rt.renderer); SDL_DestroyWindow(rt.window); rt.renderer=nullptr; rt.window=nullptr;
+        return false;
+    }
+
+    return true;
+}
+
 static void ShellLoop(Runtime& rt) {
     struct InputState {
         std::queue<std::string> cmdQueue;
@@ -455,23 +539,19 @@ static void ShellLoop(Runtime& rt) {
     };
     auto inputState = std::make_shared<InputState>();
     // Match the documented Commodiesel 60 Hz script/CPU frame scheduler.
-    constexpr double kShellTickSeconds = 1.0 / 60.0;
+    constexpr double kShellTickSeconds = 1.0 / kSchedulerHz;
     const Uint64 perfFreq = SDL_GetPerformanceFrequency();
-    const Uint64 tickCounts = perfFreq >= 60ULL ? (perfFreq + 59ULL) / 60ULL : 1ULL;
+    const Uint64 tickCounts = perfFreq >= kSchedulerHz ? (perfFreq + kSchedulerHz - 1) / kSchedulerHz : 1ULL;
     Uint64 nextTick = SDL_GetPerformanceCounter();
 
     // User-requested *display* cap: FPS = 60 / ceil((width * height) / 2048).
     // This is separate from SKILL.md's 2048 changed-texture-pixel upload budget
-    // and does not slow Lua scheduling or depend on FULLSPEED.
+    // and does not slow Lua scheduling.
     const Uint64 framebufferPixels = static_cast<Uint64>(rt.fb_width) * static_cast<Uint64>(rt.fb_height);
     const Uint64 resolutionSteps = (framebufferPixels + 2047ULL) / 2048ULL;
     const Uint64 renderTickCounts = tickCounts * (resolutionSteps > 0 ? resolutionSteps : 1ULL);
     Uint64 nextRender = nextTick;
     std::size_t schedulerCursor = 0; // slot 0 = main, other slots = workers
-    std::cout << "display FPS cap: " << (60.0 / static_cast<double>(resolutionSteps > 0 ? resolutionSteps : 1ULL))
-              << " (" << rt.fb_width << "x" << rt.fb_height << ")"
-              << "; function fullspeed (Turbo 600 + API bypass): " << (rt.fullspeed_functions ? "on" : "off")
-              << "; Luau fullspeed: " << (rt.fullspeed_luau ? "on" : "off") << '\n';
     const bool autoExitOnStdinClose = ReadEnvironmentVariable("AUTO_EXIT_ON_STDIN_CLOSE").has_value();
 
     // Optional one-shot auto-run via environment variable RUN_SCRIPT (value = filename plus optional args)
@@ -481,16 +561,21 @@ static void ShellLoop(Runtime& rt) {
     }
     PrintBanner();
 
-    // background thread to read stdin so UI stays responsive
-    std::thread inputThread([state = inputState] {
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            std::lock_guard<std::mutex> lk(state->qmtx);
-            state->cmdQueue.push(line);
-        }
-        state->input_done = true;
-    });
-    inputThread.detach();  // prevent terminate on exit if still waiting on stdin
+    // Retain opt-in stdio for automated tests; default app is fully graphical.
+    if(rt.headless_console) {
+        std::thread inputThread([state=inputState] {
+            std::string line;
+            while(std::getline(std::cin,line)) { std::lock_guard<std::mutex> lk(state->qmtx); state->cmdQueue.push(line); }
+            state->input_done=true;
+        });
+        inputThread.detach();
+    }
+    std::optional<std::filesystem::path> editPath;
+    std::vector<std::string> editLines;
+    int blankStreak=0;
+    std::optional<std::pair<std::filesystem::path,std::string>> pendingMake;
+    std::string pendingMakeName;
+    std::map<std::string,std::string> aliases;
 
     while (rt.running) {
         try {
@@ -513,6 +598,22 @@ static void ShellLoop(Runtime& rt) {
 
         PumpEvents(rt);
         if (!rt.running) break;
+        if(rt.terminal.editing&&!rt.headless_console&&editPath){
+            auto& ed=rt.terminal.editor;using A=TerminalEditor::Action;auto action=ed.action;ed.action=A::none;
+            if(action==A::save||action==A::saveQuit){if(SaveShellFile(rt,*editPath,ed.text)){ed.original=ed.text;ed.confirm=false;ed.error.clear();if(action==A::saveQuit)action=A::discard;}
+                else{ed.error="failed to save";ed.confirm=false;action=A::none;rt.terminal.changed();}}
+            if(action==A::discard){editPath.reset();rt.terminal.editing=false;ed.open("");rt.terminal.changed();}
+            if(action!=A::none)rt.terminal.changed();
+        }
+        if(!rt.terminal.editing && !rt.input_waiter) {
+            std::string prompt=pendingMake?"overwrite? (y/n)":ShellExpand(rt,rt.shell_env.count("PROMPT")?rt.shell_env.at("PROMPT"):"shell:$DIR>");
+            if(rt.terminal.prompt!=prompt){rt.terminal.prompt=std::move(prompt);rt.terminal.changed();}
+        }
+        DrawTerminal(rt);
+        if(rt.L && rt.graphics_requested && !rt.window && !rt.stop_script_requested) {
+            if(!OpenGraphics(rt)) StopActiveScript(rt,"unable to open graphics display");
+            nextRender=SDL_GetPerformanceCounter();
+        }
         // SKILL.md: 2048 changed texture pixels per 60Hz CPU tick.
         // Rendering only every N ticks must not reduce upload throughput;
         // accumulate that allowance for the next displayed frame.
@@ -520,7 +621,7 @@ static void ShellLoop(Runtime& rt) {
         rt.upload_pixels_left = (rt.upload_pixels_left + 2048 < uploadCapacity)
                                     ? (rt.upload_pixels_left + 2048) : uploadCapacity;
         const Uint64 renderNow = SDL_GetPerformanceCounter();
-        if (renderNow >= nextRender) {
+        if (rt.window && renderNow >= nextRender) {
             RenderFrame(rt);
             rt.upload_pixels_left = 0;
             // Don't catch up with a burst of frames after an expensive update.
@@ -540,18 +641,19 @@ static void ShellLoop(Runtime& rt) {
         }
 
         std::string line;
-        {
+        bool haveLine=false;
+        if(rt.input_waiter && rt.input_reply_ready) { /* retain subsequent commands until reply consumed */ }
+        else if(!rt.terminal.commands.empty()) {
+            line=std::move(rt.terminal.commands.front());rt.terminal.commands.pop_front();haveLine=true;
+        } else {
             std::lock_guard<std::mutex> lk(inputState->qmtx);
             if (!inputState->cmdQueue.empty()) {
-                line = std::move(inputState->cmdQueue.front());
-                inputState->cmdQueue.pop();
+                line=std::move(inputState->cmdQueue.front());inputState->cmdQueue.pop();haveLine=true;
             }
         }
-        if (line.empty()) {
-            SDL_Delay(0);
-            // Optional non-interactive mode: exit if stdin is closed and no program is loaded.
-            if (autoExitOnStdinClose && inputState->input_done && !rt.L) rt.running = false;
-            // also continue running any active script coroutine
+        if(!haveLine && autoExitOnStdinClose && inputState->input_done && !rt.L) rt.running=false;
+        if(haveLine && rt.input_waiter) {
+            rt.input_reply=std::move(line);rt.input_reply_ready=true;haveLine=false;
         }
 
         // Work-conserving round robin inside the current 60 Hz tick. The
@@ -567,7 +669,7 @@ static void ShellLoop(Runtime& rt) {
             schedulerCursor = (slot + 1) % slots;
             const auto now = SDL_GetTicksNS();
             if (slot == 0) {
-                if (!rt.script_thread || !rt.script_cpu.ready(now, rt.frame_index)) {
+                if (!rt.script_thread || (!rt.script_cpu.ready(now, rt.frame_index) || (rt.input_waiter==rt.script_thread && !rt.input_reply_ready))) {
                     ++idleSlots;
                     continue;
                 }
@@ -579,7 +681,7 @@ static void ShellLoop(Runtime& rt) {
                     rt.script_thread = nullptr;
                     rt.script_cpu = {};
                 } else if (status != LUA_YIELD) {
-                    PrintLuaError(rt.script_thread, "script runtime error (non-string)");
+                    PrintLuaError(rt.script_thread, "script runtime error (non-string)", true);
                     StopActiveScript(rt);
                 }
                 continue;
@@ -588,6 +690,7 @@ static void ShellLoop(Runtime& rt) {
             const std::size_t i = slot - 1;
             // Erasing a slot shifts its successor into the same position.
             auto removeTask = [&]() {
+                if(rt.input_waiter==rt.tasks[i].thread) {rt.input_waiter=nullptr;rt.input_reply_ready=false;rt.input_reply.clear();rt.terminal.prompt="shell:"+rt.fs_dir+">";rt.terminal.changed();}
                 lua_unref(rt.L, rt.tasks[i].ref);
                 rt.tasks.erase(rt.tasks.begin() + static_cast<std::ptrdiff_t>(i));
                 schedulerCursor = slot % (1 + rt.tasks.size());
@@ -597,7 +700,7 @@ static void ShellLoop(Runtime& rt) {
                 removeTask();
                 continue;
             }
-            if (!rt.tasks[i].cpu.ready(now, rt.frame_index)) {
+            if (!rt.tasks[i].cpu.ready(now, rt.frame_index) || (rt.input_waiter==rt.tasks[i].thread && !rt.input_reply_ready)) {
                 ++idleSlots;
                 continue;
             }
@@ -609,7 +712,7 @@ static void ShellLoop(Runtime& rt) {
             } else if (status != LUA_YIELD && !rt.stop_script_requested) {
                 const char* err = lua_tostring(thr, -1);
                 rt.stop_script_requested = true;
-                rt.stop_script_message = err ? err : "task runtime error (non-string)";
+                rt.stop_script_message = std::string("Error occured at runtime: ") + (err ? err : "task runtime error (non-string)");
             }
             // A resume can append tasks; the next iteration recomputes slots.
         }
@@ -617,12 +720,31 @@ static void ShellLoop(Runtime& rt) {
             StopActiveScript(rt, rt.stop_script_message);
         }
 
+        // A returned script with no live resources has ended. Static graphics and
+        // event listeners remain active just as they did in the previous runtime.
+        if(rt.L && !rt.script_thread && rt.tasks.empty() && rt.control_callbacks.empty() && rt.gpio_callbacks.empty() &&
+           std::none_of(rt.sprites.begin(),rt.sprites.end(),[](const auto& sp){return sp && sp->id!=0;}) &&
+           std::none_of(rt.textures.begin(),rt.textures.end(),[](const auto& tex){return tex && tex->id!=0;})) StopActiveScript(rt);
+        if(haveLine && editPath && rt.headless_console) {
+            if(line.empty())++blankStreak;else blankStreak=0;
+            editLines.push_back(line);
+            if(blankStreak>=3) {
+                editLines.resize(editLines.size()-3);std::string contents;
+                for(std::size_t i=0;i<editLines.size();++i){if(i)contents+='\n';contents+=editLines[i];}
+                std::cout<<(SaveShellFile(rt,*editPath,contents)?"saved\n":"failed to save\n");
+                editPath.reset();editLines.clear();blankStreak=0;rt.terminal.editing=false;
+                rt.terminal.prompt="shell:"+rt.fs_dir+">";rt.terminal.changed();
+            }
+            continue;
+        }
         // No command to process this tick; keep rendering and continue
-        if (line.empty()) continue;
+        if (!haveLine || (line.empty()&&!pendingMake)) continue;
 
-        std::istringstream iss(line);
-        std::string cmd;
-        iss >> cmd;
+        if(pendingMake){if(line=="y"||line=="yes"||line=="Y"||line=="YES"){if(SaveShellFile(rt,pendingMake->first,pendingMake->second))std::cout<<"created file: '"<<pendingMakeName<<"'\n";else std::cout<<"error: write failed\n";}else std::cout<<"cancelled\n";pendingMake.reset();continue;}
+        std::istringstream first(line);std::string cmd;first>>cmd;
+        for(int depth=0;depth<8&&aliases.count(cmd);++depth){std::string rest;std::getline(first,rest);line=aliases.at(cmd)+rest;first=std::istringstream(line);first>>cmd;}
+        if(cmd!="set"&&cmd!="alias"&&cmd!="make")line=ShellExpand(rt,line);
+        std::istringstream iss(line);iss>>cmd;
         if (cmd == "quit" || cmd == "exit") {
             rt.running = false;
             break;
@@ -637,26 +759,39 @@ static void ShellLoop(Runtime& rt) {
             std::cout << "make -// create a new file [filename -c contents]\n";
             std::cout << "run -// execute .lua files [filename] [arguments]\n";
             std::cout << "cls -// clear text in terminal\n";
+            std::cout << "set -// set shell variable [name value]\n";
+            std::cout << "unset -// remove shell variable [name]\nsource -// execute commands in a file [filename]\nalias -// set a command shortcut [name command]\nunalias -// remove a shortcut [name]\nwhich -// locate command [name]\nmkdir -// create folder [name]\ncd -// change directory [folder]\n";
             std::cout << "turbo -// 1000 units per level per thread [1..600]\n";
-            std::cout << "fullspeed -// force Turbo 600 + bypass API pacing [on|off|toggle]\n";
+            std::cout << "callback_accounting -// select empirical or strict native callback accounting [approx|strict] (next program)\n";
             std::cout << "fullspeed_luau -// remove logical CPU limit, keep responsive host scheduling [on|off|toggle] (next program)\n";
             std::cout << "scale -// set integer window scale [1..20]\n";
             std::cout << "fullscreen -// set fullscreen [on|off|toggle]\n";
-            std::cout << "shell:/> ";
+            std::cout<<"your commands:\n";for(auto& [k,v]:aliases)std::cout<<k<<" -// "<<v<<"\n";
+            std::istringstream paths(rt.shell_env.count("PATH")?rt.shell_env.at("PATH"):"/bin");std::string folder;
+            while(std::getline(paths,folder,':')){auto p=ShellPath(rt,folder);std::error_code ec;if(!p||!std::filesystem::is_directory(*p,ec))continue;for(std::filesystem::directory_iterator it(*p,ec),last;!ec&&it!=last;it.increment(ec))if(it->path().extension()==".lua")std::cout<<it->path().stem().string()<<"\n";}
+
         } else if (cmd == "echo") {
             std::string rest;
             std::getline(iss >> std::ws, rest);
             std::cout << rest << "\n";
-            std::cout << "shell:/> ";
+
         } else if (cmd == "list") {
-            for (const auto& entry : std::filesystem::directory_iterator(rt.fs_root)) {
-                std::cout << entry.path().filename().string() << "\t";
-            }
-            std::cout << "\n";
-            std::cout << "shell:/> ";
+            const std::string folder=ReadShellPathArgument(iss);auto path=ShellPath(rt,folder.empty()?".":folder);std::error_code ec;
+            std::vector<std::string> names;
+            if(!path||!std::filesystem::is_directory(*path,ec)){std::cout<<"error: folder '"<<folder<<"' does not exist\n";continue;}
+            for(std::filesystem::directory_iterator it(*path,ec),last;!ec&&it!=last;it.increment(ec)){auto name=it->path().filename().string();if(it->is_directory(ec))name+='/';names.push_back(name);}
+            std::sort(names.begin(),names.end());for(std::size_t i=0;i<names.size();++i){if(i)std::cout<<"    ";std::cout<<names[i];}std::cout<<"\n";
+        } else if(cmd=="mkdir"||cmd=="cd"){
+            std::string name;iss>>name;auto path=ShellPath(rt,name.empty()&&cmd=="cd"?"/":name);std::error_code ec;
+            if(!path){std::cout<<"error: invalid path\n";continue;}
+            if(cmd=="mkdir"){if(!std::filesystem::create_directory(*path,ec))std::cout<<"error: could not create folder\n";}
+            else if(std::filesystem::is_directory(*path,ec)){auto rel=std::filesystem::relative(*path,rt.fs_root,ec).generic_string();if(!ec)rt.fs_dir=rel=="."?"/":"/"+rel;}
+            else std::cout<<"error: folder not found\n";
+
         } else if (cmd == "cls") {
-            std::cout << "\x1B[2J\x1B[H";
-            std::cout << "shell:/> ";
+            rt.terminal.clear();
+
+
         } else if (cmd == "make") {
             std::string fname;
             iss >> fname;
@@ -675,13 +810,14 @@ static void ShellLoop(Runtime& rt) {
                 std::getline(iss, rest);
                 contents += rest;
             }
-            const auto path = ResolvePathWithinRoot(rt.fs_root, fname);
-            if (path && WriteTextFile(*path, contents)) {
-                std::cout << "created " << fname << "\n";
-            } else {
-                std::cout << "error: invalid path or write failed\n";
-            }
-            std::cout << "shell:/> ";
+            const auto path = ShellPath(rt, fname);
+            if(!path){std::cout<<"error: invalid path\n";continue;}
+            if(std::filesystem::exists(*path)){pendingMake=std::make_pair(*path,contents);pendingMakeName=fname;std::cout<<"file already exists, overwrite? (y/n)\n";continue;}
+            if(SaveShellFile(rt,*path,contents)){
+                if(contents.empty())std::cout<<"file contents not set. you can edit the blank file using the 'edit' command\n";
+                std::cout<<"created file: '"<<fname<<"'\n";
+            }else std::cout<<"error: invalid path or write failed\n";
+
         } else if (cmd == "del" || cmd == "delete") {
             std::string fname;
             iss >> fname;
@@ -689,101 +825,47 @@ static void ShellLoop(Runtime& rt) {
                 std::cout << "error: filename not set\n";
                 continue;
             }
-            const auto path = ResolvePathWithinRoot(rt.fs_root, fname);
+            const auto path = ShellPath(rt, fname);
             std::error_code ec;
             if (path && std::filesystem::remove(*path, ec)) {
-                std::cout << "deleted " << *path << "\n";
+                FileMetadata::removed(rt.fs_root,*path);std::cout << "deleted " << fname << "\n";
             } else {
                 std::cout << "could not delete (missing?)\n";
             }
-            std::cout << "shell:/> ";
+
         } else if (cmd == "edit") {
-            std::string fname;
-            iss >> fname;
+            const std::string fname = ReadShellPathArgument(iss);
             if (fname.empty()) {
                 std::cout << "error: filename not set\n";
                 continue;
             }
-            // show current contents if present
-            std::string existing;
-            const auto path = ResolvePathWithinRoot(rt.fs_root, fname);
-            if (!path) {
-                std::cout << "error: invalid path\n";
-                continue;
-            }
-            if (ReadTextFile(*path, existing)) {
-                std::cout << "--- current " << fname << " ---\n" << existing << "--- end ---\n";
-            } else {
-                std::cout << "(new file)\n";
-            }
-            // Try external editor first
-            if (LaunchExternalEditor(*path)) {
-                std::cout << "opened in notepad; saved when you close it\n";
-            } else {
-                std::cout << "Enter lines, finish with three consecutive blank lines:\n";
-                auto popLineBlocking = [&]() -> std::string {
-                    std::string ln;
-                    for (;;) {
-                        {
-                            std::lock_guard<std::mutex> lk(inputState->qmtx);
-                            if (!inputState->cmdQueue.empty()) {
-                                ln = std::move(inputState->cmdQueue.front());
-                                inputState->cmdQueue.pop();
-                                break;
-                            }
-                        }
-                        if (inputState->input_done) break;
-                        SDL_Delay(1);
-                    }
-                    return ln;
-                };
-
-                std::vector<std::string> lines;
-                int blankStreak = 0;
-                while (true) {
-                    std::string buf = popLineBlocking();
-                    if (buf.empty()) {
-                        ++blankStreak;
-                    } else {
-                        blankStreak = 0;
-                    }
-                    lines.push_back(buf);
-                    if (blankStreak >= 3) break;
-                }
-                // remove the 3 ending blanks
-                for (int i = 0; i < 3 && !lines.empty(); ++i) lines.pop_back();
-                std::string all;
-                for (std::size_t i = 0; i < lines.size(); ++i) {
-                    all += lines[i];
-                    if (i + 1 < lines.size()) all += "\n";
-                }
-                if (WriteTextFile(*path, all)) std::cout << "saved " << fname << "\n";
-                else std::cout << "failed to save\n";
-            }
-            std::cout << "shell:/> ";
+            std::string existing;const auto path=ShellPath(rt,fname);
+            if(!path||!ReadTextFile(*path,existing)){std::cout<<"error: file '"<<fname<<"' does not exist\n";continue;}
+            editPath=*path;rt.terminal.editing=true;rt.terminal.editor.open(existing);rt.terminal.changed();
+            if(rt.headless_console){std::cout<<existing<<"\nEnter replacement text; finish with three consecutive blank lines.\n";editLines.clear();blankStreak=0;rt.terminal.prompt="edit>";}
         } else if (cmd == "read") {
-            std::string fname;
-            iss >> fname;
+            const std::string fname = ReadShellPathArgument(iss);
             if (fname.empty()) {
                 std::cout << "error: filename not set\n";
                 continue;
             }
             std::string contents;
-            const auto path = ResolvePathWithinRoot(rt.fs_root, fname);
+            const auto path = ShellPath(rt, fname);
             if (path && ReadTextFile(*path, contents)) {
-                std::cout << contents << "\n";
+                std::cout << "creator: admin\ncreation: " << FileMetadata::creation(rt.fs_root,*path) << "\n" << contents << (contents.empty()||contents.back()!='\n'?"\n":"");
             } else {
-                std::cout << "error: file not found\n";
+                std::cout << "error: file '" << fname << "' does not exist\n";
             }
-            std::cout << "shell:/> ";
+
         } else if (cmd == "stop") {
             if (rt.L || rt.script_thread || !rt.tasks.empty()) {
+                const auto name=rt.script_name;
                 StopActiveScript(rt);
-                std::cout << "stopped\n";
+                std::cout << "ended program '"<<name<<"'\n";
             } else {
                 std::cout << "error: nothing running\n";
             }
-            std::cout << "shell:/> ";
+
         } else if (cmd == "run") {
             std::string fname;
             iss >> fname;
@@ -791,16 +873,17 @@ static void ShellLoop(Runtime& rt) {
             std::string arg;
             while (iss >> arg) args.push_back(arg);
             if (fname.empty()) {
-                std::cout << "usage: run <filename> [args...]\n";
+                std::cout << "error: filename not set\n";
                 continue;
             }
+            if(rt.L){std::cout<<"error: program '"<<rt.script_name<<"' is running, stop it first\n";continue;}
             try {
-                const auto path = ResolvePathWithinRoot(rt.fs_root, fname);
-                if (!path) {
-                    std::cout << "error: invalid path\n";
+                const auto path = ShellPath(rt, fname);
+                std::error_code ec;
+                if (!path || !std::filesystem::is_regular_file(*path,ec)) {
+                    std::cout << "error: file '"<<fname<<"' does not exist\n";
                     continue;
                 }
-                std::cout << "running " << path->string() << "\n";
                 if (!RunScript(rt, *path, args)) {
                     std::cout << "runtime error\n";
                 }
@@ -811,7 +894,36 @@ static void ShellLoop(Runtime& rt) {
                 std::cerr << "Unknown exception while running " << fname << "\n";
                 StopActiveScript(rt);
             }
-            std::cout << "shell:/> ";
+
+        } else if(cmd=="which"){
+            std::string name;iss>>name;bool found=false;
+            if(auto it=aliases.find(name);it!=aliases.end()){std::cout<<it->second<<"\n";found=true;}
+            else {const std::string builtins=" help echo list cls make del delete edit read stop run set unset source alias unalias which mkdir cd turbo callback_accounting fullspeed fullspeed_luau scale fullscreen quit exit ";if(!name.empty()&&builtins.find(" "+name+" ")!=std::string::npos){std::cout<<"builtin: "<<name<<"\n";found=true;}}
+            if(!found){std::istringstream paths(rt.shell_env.count("PATH")?rt.shell_env.at("PATH"):"/bin");std::string folder;while(std::getline(paths,folder,':')){auto p=ShellPath(rt,folder+"/"+name+".lua");if(p&&std::filesystem::is_regular_file(*p)){std::cout<<folder<<"/"<<name<<".lua\n";found=true;break;}}}
+            if(!found)std::cout<<"error: command not found\n";
+        } else if(cmd=="source"){
+            std::string name,contents;iss>>name;auto path=ShellPath(rt,name);if(path&&ReadTextFile(*path,contents))QueueSource(rt,contents);else std::cout<<"error: file not found\n";
+        } else if(cmd=="alias"||cmd=="unalias"){
+            std::string name,value;iss>>name;std::getline(iss>>std::ws,value);
+            if(cmd=="unalias")aliases.erase(name);else if(name.empty()){for(auto& [k,v]:aliases)std::cout<<k<<" "<<v<<"\n";}
+            else if(!value.empty()&&aliases.size()<64){static const std::string builtins=" help echo list cls make del delete edit read stop run set unset source alias unalias which mkdir cd turbo callback_accounting fullspeed fullspeed_luau scale fullscreen quit exit ";if(builtins.find(" "+name+" ")==std::string::npos)aliases[name]=value;else std::cout<<"error: cannot replace builtin command\n";}
+        } else if (cmd == "set" || cmd=="unset") {
+            std::string key,value;iss>>key;std::getline(iss>>std::ws,value);
+            for(char& c:key)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if(key.empty()){for(const auto& [k,v]:rt.shell_env)std::cout<<k<<"="<<v<<"\n";continue;}
+            if(cmd=="unset"){rt.shell_env.erase(key);if(key=="STATUS")rt.terminal.status.clear();if(key=="TEXTCOLOUR")value="0";else if(key=="TEXTBG")value="1";else if(key=="GRAPHICSBG")value="0";else {rt.terminal.changed();continue;}}
+            if(key=="TEXTCOLOUR"||key=="TEXTBG"||key=="GRAPHICSBG") {
+                try {std::size_t used=0;int v=std::stoi(value,&used,0);
+                    if(used!=value.size()||v<0||v>255)throw std::out_of_range("palette");
+                    auto colour=static_cast<std::uint8_t>(v);
+                    if(key=="TEXTCOLOUR"){rt.shell_textcolour=colour;rt.render.textcolour=colour;}
+                    else if(key=="TEXTBG"){rt.shell_textbg=colour;rt.render.textbg=colour;}
+                    else {rt.shell_graphicsbg=colour;rt.render.graphicsbg=colour;}
+                    rt.shell_env[key]=value;rt.terminal.changed();
+                }catch(...){std::cout<<"error: expected palette index 0..255\n";}
+            } else if(key=="RESOLUTION"||key=="VRAM"||key=="FULLSPEED_LUAU"||key=="CALLBACK_ACCOUNTING") {rt.shell_env[key]=value;std::cout<<"emulator configuration applies on restart\n";}
+            else if(key.size()<=64&&value.size()<=1000&&(rt.shell_env.count(key)||rt.shell_env.size()<64)){rt.shell_env[key]=value;if(key=="STATUS")rt.terminal.status=ShellExpand(rt,value);rt.terminal.changed();}
+            else std::cout<<"error: invalid shell variable\n";
         } else if (cmd == "turbo") {
             int speed = 0;
             if (!(iss >> speed) || speed < kTurboMin || speed > kTurboMax) {
@@ -819,13 +931,25 @@ static void ShellLoop(Runtime& rt) {
             } else {
                 rt.turbo = speed;
                 std::cout << "turbo=" << speed;
-                if (rt.fullspeed_functions) std::cout << " (effective Turbo 600)";
                 if (rt.fullspeed_luau) std::cout << " (logical CPU limit disabled)";
                 std::cout << "\n";
             }
-            std::cout << "shell:/> ";
-        } else if (cmd == "fullspeed" || cmd == "fullspeed_luau") {
-            bool& enabled = cmd == "fullspeed" ? rt.fullspeed_functions : rt.fullspeed_luau;
+
+        } else if (cmd == "callback_accounting") {
+            std::string mode;
+            iss >> mode;
+            if (mode.empty()) std::cout << "callback_accounting=" << (rt.approximate_native_accounting ? "approx" : "strict") << '\n';
+            else if (mode != "approx" && mode != "strict") std::cout << "usage: callback_accounting [approx|strict]\n";
+            else if (rt.L) std::cout << "stop the current program before changing accounting\n";
+            else {
+                rt.approximate_native_accounting = mode == "approx";
+                std::cout << "callback_accounting=" << mode << '\n';
+            }
+
+        } else if (cmd == "fullspeed") {
+            std::cout << "function fullspeed was removed; use turbo to select CPU speed\n";
+        } else if (cmd == "fullspeed_luau") {
+            bool& enabled = rt.fullspeed_luau;
             std::string mode;
             iss >> mode;
             if (mode.empty()) {
@@ -838,7 +962,7 @@ static void ShellLoop(Runtime& rt) {
                 enabled = mode == "toggle" ? !enabled : mode == "on";
                 std::cout << cmd << '=' << (enabled ? "on" : "off") << '\n';
             }
-            std::cout << "shell:/> ";
+
         } else if (cmd == "scale") {
             int scale = 0;
             if (!(iss >> scale)) {
@@ -847,14 +971,15 @@ static void ShellLoop(Runtime& rt) {
                 ApplyWindowScale(rt, scale);
                 std::cout << "scale set to " << rt.window_scale << "\n";
             }
-            std::cout << "shell:/> ";
+
         } else if (cmd == "fullscreen") {
             std::string mode;
             iss >> mode;
             if (mode.empty()) mode = "toggle";
             bool enable = false;
             bool valid = true;
-            const bool isFs = rt.window && ((SDL_GetWindowFlags(rt.window) & SDL_WINDOW_FULLSCREEN) != 0);
+            SDL_Window* target=rt.window?rt.window:rt.terminalDisplay.window;
+            const bool isFs = target && ((SDL_GetWindowFlags(target) & SDL_WINDOW_FULLSCREEN) != 0);
             if (mode == "on" || mode == "1" || mode == "true") enable = true;
             else if (mode == "off" || mode == "0" || mode == "false") enable = false;
             else if (mode == "toggle") enable = !isFs;
@@ -866,26 +991,26 @@ static void ShellLoop(Runtime& rt) {
                 ToggleFullscreen(rt, enable);
                 std::cout << "fullscreen " << (enable ? "on" : "off") << "\n";
             }
-            std::cout << "shell:/> ";
+
         } else {
-            // ignore unknown input (prevents prompt spam when stdin carries script lines)
-            std::cout << "shell:/> ";
+            bool found=false;std::istringstream paths(rt.shell_env.count("PATH")?rt.shell_env.at("PATH"):"/bin");std::string folder;
+            while(std::getline(paths,folder,':')){auto p=ShellPath(rt,folder+"/"+cmd+".lua");if(p&&std::filesystem::is_regular_file(*p)){std::vector<std::string> args;std::string arg;while(iss>>arg)args.push_back(arg);if(rt.L)std::cout<<"error: a program is running, stop it first\n";else RunScript(rt,*p,args);found=true;break;}}
+            if(!found)std::cout<<"error: '"<<cmd<<"' command not found\n";
         }
         } catch (const std::exception& exception) {
             ContainHostException(rt, exception.what());
             nextTick = SDL_GetPerformanceCounter() + tickCounts;
-            std::cout << "shell:/> ";
+
         } catch (...) {
             ContainHostException(rt, "unknown native failure");
             nextTick = SDL_GetPerformanceCounter() + tickCounts;
-            std::cout << "shell:/> ";
+
         }
     }
 }
 
-int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
+static int RunApplication() {
+    SDL_SetMainReady();
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         std::cerr << "SDL init failed: " << SDL_GetError() << "\n";
         return 1;
@@ -900,35 +1025,26 @@ int main(int argc, char** argv) {
     const auto configuredResolution = ReadOrCreateShellResolution(rt.fs_root);
     rt.fb_width = configuredResolution.width;
     rt.fb_height = configuredResolution.height;
-    rt.fullspeed_functions = configuredResolution.fullspeed;
+    rt.approximate_native_accounting = configuredResolution.approximate_native_accounting;
     rt.fullspeed_luau = configuredResolution.fullspeed_luau;
     rt.unlimited_vram = configuredResolution.unlimited_vram;
     rt.base_vram_bytes = configuredResolution.vram_kb * 1024;
-    const SDL_Point initialWindowSize = DefaultWindowSize(rt);
-    rt.window = SDL_CreateWindow("Commodiesel", initialWindowSize.x, initialWindowSize.y,
-                                 SDL_WINDOW_RESIZABLE);
-    if (!rt.window) {
-        std::cerr << "SDL window failed: " << SDL_GetError() << "\n";
-        return 1;
+    for(const auto& [k,v]:configuredResolution.env)rt.shell_env[k]=v;
+    if(rt.shell_env.count("STATUS"))rt.terminal.status=ShellExpand(rt,rt.shell_env.at("STATUS"));
+    rt.shell_textcolour=configuredResolution.textcolour;
+    rt.shell_textbg=configuredResolution.textbg;
+    rt.shell_graphicsbg=configuredResolution.graphicsbg;
+    rt.render.textcolour=rt.shell_textcolour;
+    rt.render.textbg=rt.shell_textbg;
+    rt.render.graphicsbg=rt.shell_graphicsbg;
+    rt.headless_console=ReadEnvironmentVariable("COMMO_STDIO").has_value() || ReadEnvironmentVariable("AUTO_EXIT_ON_STDIN_CLOSE").has_value();
+    if (!rt.headless_console && !OpenTerminal(rt)) {
+        SDL_Log("Could not create console: %s",SDL_GetError()); SDL_Quit(); return 1;
     }
-    rt.renderer = SDL_CreateRenderer(rt.window, nullptr);
-    if (!rt.renderer) {
-        std::cerr << "SDL renderer accel failed, retrying software: " << SDL_GetError() << "\n";
-        rt.renderer = SDL_CreateRenderer(rt.window, "software");
-    }
-    if (!rt.renderer) {
-        std::cerr << "SDL renderer failed: " << SDL_GetError() << "\n";
-        return 1;
-    }
-    // The emulated display cap is controlled by the resolution formula, never VSync.
-    SDL_SetRenderVSync(rt.renderer, 0);
-    rt.framebuf = SDL_CreateTexture(rt.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, rt.fb_width,
-                                    rt.fb_height);
-    if (rt.framebuf) SDL_SetTextureScaleMode(rt.framebuf, SDL_SCALEMODE_NEAREST);
-    if (!rt.framebuf) {
-        std::cerr << "SDL texture failed: " << SDL_GetError() << "\n";
-        return 1;
-    }
+    // Redirect existing shell and host diagnostics into the graphical console.
+    auto* savedOut=std::cout.rdbuf(); auto* savedErr=std::cerr.rdbuf();
+    TerminalStream out(rt.terminal,rt.headless_console?savedOut:nullptr), err(rt.terminal,rt.headless_console?savedErr:nullptr,0xffff7070u);
+    std::cout.rdbuf(&out);std::cerr.rdbuf(&err);
 
     SDL_AudioSpec want{};
     want.freq = static_cast<int>(rt.sample_rate);
@@ -954,11 +1070,17 @@ int main(int argc, char** argv) {
     if (rt.audio_dump_enabled && !rt.audio_dump_samples.empty()) {
         WriteMonoWav16(rt.audio_dump_path, rt.audio_dump_samples, static_cast<int>(rt.sample_rate));
     }
-    SDL_DestroyTexture(rt.framebuf);
-    SDL_DestroyRenderer(rt.renderer);
-    SDL_DestroyWindow(rt.window);
+    std::cout.rdbuf(savedOut);std::cerr.rdbuf(savedErr);
+    CloseTerminal(rt);
     SDL_Quit();
     return 0;
 }
 
 
+
+#ifdef _WIN32
+// A graphical-subsystem executable: launching it never creates a host console.
+int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR,int) { return RunApplication(); }
+#else
+int main(int,char**) { return RunApplication(); }
+#endif

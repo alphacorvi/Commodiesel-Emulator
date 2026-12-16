@@ -1,6 +1,7 @@
 #include "bindings.hpp"
 #include "cpu_instrument.hpp"
 #include "file_utils.hpp"
+#include "file_metadata.hpp"
 #include "palette.hpp"
 
 #include <SDL3/SDL.h>
@@ -257,6 +258,29 @@ Vec2 TableToVec2(lua_State* L, int idx) {
     return v;
 }
 
+int RawError(lua_State* L, const char* message) {
+    lua_pushstring(L, message);
+    lua_error(L);
+    return 0;
+}
+
+template<class... Args> void PushFormatted(lua_State* L, const char* fmt, Args... args) {
+    // The fixed error strings here are bounded, except user-supplied paths/notes.
+    const int count = std::snprintf(nullptr,0,fmt,args...);
+    if (count<0) { lua_pushstring(L,"error formatting message"); return; }
+    std::string message(static_cast<std::size_t>(count)+1,'\0');
+    std::snprintf(message.data(),message.size(),fmt,args...);
+    lua_pushlstring(L,message.data(),static_cast<std::size_t>(count));
+}
+
+bool PaletteValue(lua_State* L, int idx, int& value) {
+    if (lua_type(L, idx) != LUA_TNUMBER) return false;
+    const double n = lua_tonumber(L, idx);
+    if (!std::isfinite(n) || n < 0 || n > 255 || std::floor(n) != n) return false;
+    value = static_cast<int>(n);
+    return true;
+}
+
 bool ParseVec2Internal(lua_State* L, int idx, Vec2& out) {
     if (lua_istable(L, idx) || IsVector2(L, idx)) {
         out = TableToVec2(L, idx);
@@ -267,8 +291,9 @@ bool ParseVec2Internal(lua_State* L, int idx, Vec2& out) {
 
 int lua_load_source(lua_State* L) {
     size_t size = 0;
-    const char* source = luaL_checklstring(L, 1, &size);
-    const char* name = luaL_optstring(L, 2, "load");
+    if (lua_type(L, 1) != LUA_TSTRING) return RawError(L, "load expects a string of code");
+    const char* source = lua_tolstring(L, 1, &size);
+    const char* name = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "load";
     try {
         Luau::CompileOptions opts;
         auto bytecode = Luau::compile(GetRuntime(L)->fullspeed_luau ? std::string(source, size) : InstrumentCommodieselCycles(std::string(source, size)), opts);
@@ -327,8 +352,8 @@ int lua_require_fs(lua_State* L) {
 
 // Vector2 userdata -------------------------------------------------
 int lua_vector2_new_ud(lua_State* L) {
-    double x = luaL_optnumber(L, 1, 0.0);
-    double y = luaL_optnumber(L, 2, 0.0);
+    double x = lua_tonumber(L, 1);
+    double y = lua_tonumber(L, 2);
     auto* v = static_cast<Vec2*>(lua_newuserdata(L, sizeof(Vec2)));
     v->x = static_cast<float>(x);
     v->y = static_cast<float>(y);
@@ -369,21 +394,16 @@ int lua_vector2_index(lua_State* L) {
         lua_setmetatable(L, -2);
         return 1;
     }
-    return 0;
+    PushFormatted(L,"%s is not a valid member of Vector2",key); lua_error(L); return 0;
 }
 
 int lua_vector2_newindex(lua_State* L) {
-    auto* v = CheckVec2(L, 1);
-    const char* key = luaL_checkstring(L, 2);
-    if (strcmp(key, "X") == 0 || strcmp(key, "x") == 0) {
-        v->x = static_cast<float>(luaL_checknumber(L, 3));
-        return 0;
-    }
-    if (strcmp(key, "Y") == 0 || strcmp(key, "y") == 0) {
-        v->y = static_cast<float>(luaL_checknumber(L, 3));
-        return 0;
-    }
-    return 0;
+    CheckVec2(L,1);
+    const char* key=luaL_checkstring(L,2);
+    if(strcmp(key,"X")==0 || strcmp(key,"x")==0 || strcmp(key,"Y")==0 || strcmp(key,"y")==0)
+        PushFormatted(L,"%s member of Vector2 is read-only and cannot be assigned to",key);
+    else PushFormatted(L,"%s is not a valid member of Vector2",key);
+    lua_error(L); return 0;
 }
 
 int lua_vector2_add(lua_State* L) {
@@ -443,13 +463,21 @@ int lua_vector2_unm(lua_State* L) {
 int lua_vector2_tostring(lua_State* L) {
     auto* a = CheckVec2(L, 1);
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "Vector2(%.3f, %.3f)", a->x, a->y);
+    std::snprintf(buf, sizeof(buf), "%.9g, %.9g", a->x, a->y);
     lua_pushstring(L, buf);
     return 1;
 }
 
 Texture* CheckTexture(lua_State* L, int idx) {
-    auto* handle = static_cast<TextureHandle*>(luaL_checkudata(L, idx, "TextureMT"));
+    TextureHandle* handle = nullptr;
+    if (lua_istable(L, idx)) {
+        if (lua_getmetatable(L, idx)) {
+            lua_getfield(L, -1, "__texture_handle");
+            if (lua_type(L, -1) == LUA_TUSERDATA) handle = static_cast<TextureHandle*>(luaL_checkudata(L, -1, "TextureMT"));
+            lua_pop(L, 2);
+        }
+    } else if (lua_type(L, idx) == LUA_TUSERDATA) handle = static_cast<TextureHandle*>(luaL_checkudata(L, idx, "TextureMT"));
+    if (!handle) { luaL_error(L, "texture expected"); return nullptr; }
     if (!handle->ptr || handle->id <= 0 || handle->ptr->id != handle->id) {
         luaL_error(L, "texture no longer exists");
     }
@@ -604,14 +632,17 @@ void PumpHostOnly(Runtime& rt) {
     if (!(SDL_WasInit(SDL_INIT_EVENTS) & SDL_INIT_EVENTS)) return;
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_EVENT_QUIT ||
-            (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && rt.window &&
-             event.window.windowID == SDL_GetWindowID(rt.window))) {
+        if (HandleTerminalEvent(rt,event)) { if(rt.stop_script_requested || !rt.running) break; continue; }
+        if (event.type == SDL_EVENT_QUIT) {
             rt.running = false;
             RequestScriptStop(&rt, "stopped");
             break;
         }
+        if(event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED && rt.window && event.window.windowID==SDL_GetWindowID(rt.window)) {
+            RequestScriptStop(&rt,"stopped"); break;
+        }
         if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) continue;
+        if(!rt.window || event.key.windowID!=SDL_GetWindowID(rt.window)) continue;
         if (event.type == SDL_EVENT_KEY_DOWN &&
             (event.key.key == SDLK_F10 ||
              (event.key.key == 'c' && (event.key.mod & SDL_KMOD_CTRL)))) {
@@ -635,53 +666,79 @@ void HostInterrupt(lua_State* L, int gc) {
         luaL_error(L, "script stopped");
         return;
     }
-    // A charge incurred in a native callback must be deferred until the VM
-    // reaches a yieldable point. Budget suspension is not host preemption.
+    // Reset the timer as soon as a yieldable boundary is seen. Otherwise
+    // unrelated short native calls could be mistaken for one long callback.
+    if (rt->native_watchdog.active &&
+        (rt->native_watchdog_thread != L || lua_isyieldable(L))) {
+        rt->native_watchdog.reset();
+        rt->native_watchdog_thread = nullptr;
+    }
     if (cpu && cpu->pending_yield && lua_isyieldable(L)) {
-        cpu->reset_budget();
-        lua_yield(L, 0);
-        return;
+        if (cpu->exhausted(rt->effective_turbo())) {
+            cpu->consume_budget(rt->effective_turbo());
+            lua_yield(L, 0);
+            return;
+        }
+        cpu->pending_yield = false;
     }
     if ((++rt->interrupt_samples & kInterruptSampleMask) != 0) return;
     const auto now = SDL_GetTicksNS();
-    if (cpu && cpu->time_exhausted(now) && lua_isyieldable(L)) {
+    const bool yieldable = lua_isyieldable(L) != 0;
+    if (!yieldable) {
+        rt->native_watchdog_thread = L;
+        if (rt->native_watchdog.observe(now, true)) {
+            RequestScriptStop(rt, "non-yieldable Lua callback exceeded host watchdog (250 ms)");
+            luaL_error(L, "non-yieldable Lua callback exceeded host watchdog (250 ms)");
+            return;
+        }
+    }
+    if (cpu && cpu->time_exhausted(now) && yieldable) {
         cpu->host_yield();
         lua_yield(L, 0);
         return;
     }
-    // A native callback can legitimately run longer than one host quantum.
-    // Do not abort based on elapsed wall time or force a yield through C frames.
-    // Keep the host event queue serviced; never dispatch another guest callback
-    // or mutate the logical clock/budget here. Normal preemption resumes at the
-    // next yieldable VM safepoint. C calls with no safepoints remain synchronous.
-    if ((!cpu || !lua_isyieldable(L)) &&
-        now - rt->last_host_event_pump_ns >= kHostEventIntervalNs) {
+    // Keep host events serviced while a non-yieldable callback is active.
+    // Never suspend through a C frame or run another guest callback here.
+    if ((!cpu || !yieldable) && now - rt->last_host_event_pump_ns >= kHostEventIntervalNs) {
         rt->last_host_event_pump_ns = now;
         PumpHostOnly(*rt);
         if (rt->stop_script_requested) luaL_error(L, "script stopped");
     }
 }
 
-// One checkpoint at each executed loop or standalone do body entry.
+// Exactly one checkpoint per executed loop or standalone do body entry.
 int lua_cd_cycle(lua_State* L) {
     auto* rt = GetRuntime(L);
     auto* cpu = CurrentCpu(rt, L);
     if (!cpu || rt->fullspeed_luau) return 0;
-    const bool exhausted = cpu->charge(rt->effective_turbo());
-    if (rt->stop_script_requested || exhausted || cpu->pending_yield) {
-        if (!lua_isyieldable(L)) {
+    const bool yieldable = lua_isyieldable(L) != 0;
+    if (yieldable && rt->native_watchdog.active) {
+        rt->native_watchdog.reset();
+        rt->native_watchdog_thread = nullptr;
+    }
+    const bool exhausted = cpu->charge(rt->effective_turbo(), !yieldable,
+                                       rt->approximate_native_accounting);
+    if (rt->stop_script_requested) {
+        if (yieldable) return lua_yield(L, 0);
+        luaL_error(L, "script stopped");
+        return 0;
+    }
+    if (exhausted) {
+        if (!yieldable) {
             cpu->pending_yield = true;
             return 0;
         }
-        cpu->reset_budget();
+        cpu->consume_budget(rt->effective_turbo());
         return lua_yield(L, 0);
     }
+    cpu->pending_yield = false;
     return 0;
 }
 
 int lua_os_getenv(lua_State* L) {
     auto* rt = GetRuntime(L);
-    const char* name = luaL_checkstring(L, 1);
+    if (lua_type(L,1) != LUA_TSTRING) return RawError(L,"os.getenv expects a variable name");
+    const char* name = lua_tostring(L,1);
     auto found = rt->shell_env.find(name);
     if (found == rt->shell_env.end()) lua_pushnil(L);
     else lua_pushstring(L, found->second.c_str());
@@ -716,6 +773,9 @@ int lua_os_turbo(lua_State* L) {
 
 int lua_wait(lua_State* L) {
     auto* rt = GetRuntime(L);
+    if (!lua_isnoneornil(L,1) && !lua_isnumber(L,1)) {
+        PushFormatted(L,"ServerScriptService.Modules.Program:1505: invalid argument #1 to 'wait' (number expected, got %s)",lua_typename(L,lua_type(L,1))); lua_error(L); return 0;
+    }
     const double seconds = luaL_optnumber(L, 1, 0.0);
     if (!std::isfinite(seconds) || seconds > kMaxWaitSeconds)
         luaL_error(L, "wait duration must be finite and no greater than 24 hours");
@@ -731,9 +791,9 @@ int lua_wait(lua_State* L) {
 // color3.fromPalette
 void PushPaletteColor3(lua_State* L, std::uint8_t idx) {
     const std::uint32_t argb = PaletteIndexToARGB(idx);
-    const lua_Number r = static_cast<lua_Number>((argb >> 16) & 0xFFu) / 255.0;
-    const lua_Number g = static_cast<lua_Number>((argb >> 8) & 0xFFu) / 255.0;
-    const lua_Number b = static_cast<lua_Number>(argb & 0xFFu) / 255.0;
+    const lua_Number r = static_cast<float>((argb >> 16) & 0xFFu) / 255.0f;
+    const lua_Number g = static_cast<float>((argb >> 8) & 0xFFu) / 255.0f;
+    const lua_Number b = static_cast<float>(argb & 0xFFu) / 255.0f;
     lua_createtable(L, 0, 6);
     lua_pushnumber(L, r); lua_setfield(L, -2, "r");
     lua_pushnumber(L, g); lua_setfield(L, -2, "g");
@@ -744,36 +804,36 @@ void PushPaletteColor3(lua_State* L, std::uint8_t idx) {
 }
 
 int lua_color3_new(lua_State* L) {
-    double r = luaL_optnumber(L, 1, 0.0);
-    double g = luaL_optnumber(L, 2, 0.0);
-    double b = luaL_optnumber(L, 3, 0.0);
+    double r = lua_tonumber(L, 1);
+    double g = lua_tonumber(L, 2);
+    double b = lua_tonumber(L, 3);
     lua_createtable(L, 0, 6);
-    lua_pushnumber(L, static_cast<lua_Number>(r));
+    lua_pushnumber(L, static_cast<lua_Number>(static_cast<float>(r)));
     lua_setfield(L, -2, "r");
-    lua_pushnumber(L, static_cast<lua_Number>(g));
+    lua_pushnumber(L, static_cast<lua_Number>(static_cast<float>(g)));
     lua_setfield(L, -2, "g");
-    lua_pushnumber(L, static_cast<lua_Number>(b));
+    lua_pushnumber(L, static_cast<lua_Number>(static_cast<float>(b)));
     lua_setfield(L, -2, "b");
-    lua_pushnumber(L, static_cast<lua_Number>(r));
+    lua_pushnumber(L, static_cast<lua_Number>(static_cast<float>(r)));
     lua_setfield(L, -2, "R");
-    lua_pushnumber(L, static_cast<lua_Number>(g));
+    lua_pushnumber(L, static_cast<lua_Number>(static_cast<float>(g)));
     lua_setfield(L, -2, "G");
-    lua_pushnumber(L, static_cast<lua_Number>(b));
+    lua_pushnumber(L, static_cast<lua_Number>(static_cast<float>(b)));
     lua_setfield(L, -2, "B");
     return 1;
 }
 
 int lua_color3_from_palette(lua_State* L) {
-    const lua_Integer idx = luaL_checkinteger(L, 1);
-    if (idx < 0 || idx > 255) luaL_error(L, "palette index must be 0..255");
+    int idx = 0;
+    if (!PaletteValue(L, 1, idx)) return 0;
     PushPaletteColor3(L, static_cast<std::uint8_t>(idx));
     return 1;
 }
 
 int lua_vector3_new(lua_State* L) {
-    double x = luaL_optnumber(L, 1, 0.0);
-    double y = luaL_optnumber(L, 2, 0.0);
-    double z = luaL_optnumber(L, 3, 0.0);
+    double x = lua_tonumber(L, 1);
+    double y = lua_tonumber(L, 2);
+    double z = lua_tonumber(L, 3);
     lua_createtable(L, 0, 6);
     lua_pushnumber(L, static_cast<lua_Number>(x));
     lua_setfield(L, -2, "x");
@@ -793,28 +853,28 @@ int lua_vector3_new(lua_State* L) {
 // texture.new(size: vector2, pixeldata: table)
 int lua_texture_new(lua_State* L) {
     auto* rt = GetRuntime(L);
-    if (!lua_istable(L, 1) && !IsVector2(L, 1)) {
-        luaL_error(L, "texture size must be vector2");
-    }
+    if (!IsVector2(L, 1)) return RawError(L, "texture size must be a vector2");
     Vec2 size = TableToVec2(L, 1);
-    if (!IsFiniteVec2(size)) {
-        luaL_error(L, "texture size must be finite");
-    }
-    if (size.x <= 0.0f || size.y <= 0.0f) {
-        luaL_error(L, "texture size invalid");
-    }
-    if (size.x > 8.0f || size.y > 128.0f) {
-        luaL_error(L, "texture too large (max 8x128)");
-    }
-    int w = static_cast<int>(size.x);
-    int h = static_cast<int>(size.y);
-    if (w <= 0 || h <= 0) {
-        luaL_error(L, "texture size invalid");
-    }
+    if (!IsFiniteVec2(size)) return RawError(L, "texture size must be finite");
+    int w = static_cast<int>(std::clamp(size.x, 1.0f, 8.0f));
+    int h = static_cast<int>(std::clamp(size.y, 1.0f, 128.0f));
     std::size_t needed = static_cast<std::size_t>(w * h);
     if (!lua_isnoneornil(L, 3)) luaL_error(L, "texture.new does not accept a custom alpha channel");
-    const std::size_t neededBytes = needed;  // Commodiesel VRAM is counted in palette pixels.
-    luaL_checktype(L, 2, LUA_TTABLE);
+    const std::size_t neededBytes = needed;
+    if (!lua_isnoneornil(L, 2) && !lua_istable(L, 2)) return RawError(L, "pixel data must be a table of colours");
+    std::size_t len = lua_istable(L,2) ? lua_objlen(L,2) : 0;
+    if (len > needed) {
+        std::size_t prefix = 0;
+        for (; prefix < len && prefix <= needed; ++prefix) {
+            lua_rawgeti(L,2,static_cast<int>(prefix+1)); bool missing=lua_isnil(L,-1); lua_pop(L,1);
+            if (missing) break;
+        }
+        if (prefix > needed) {
+            PushFormatted(L, "texture data too large: data exceeds buffer by %d pixels.", static_cast<int>(len-needed));
+            lua_error(L); return 0;
+        }
+        len = prefix;
+    }
     std::size_t capacity = VramCapacityBytes(rt);
     if (!rt->unlimited_vram &&
         (rt->render.vram_used > capacity || neededBytes > capacity - rt->render.vram_used)) {
@@ -858,54 +918,60 @@ int lua_texture_new(lua_State* L) {
     }
     stored->w = w;
     stored->h = h;
-    for (std::size_t i = 0; i < needed; ++i) {
+    for (std::size_t i = 0; i < len; ++i) {
         lua_rawgeti(L, 2, static_cast<int>(i + 1));
-        int isnum = 0;
-        lua_Integer v = lua_tointegerx(L, -1, &isnum);
-        lua_pop(L, 1);
-        if (!isnum || v < 0 || v > 255) luaL_error(L, "texture pixel must be an integer from 0 to 255");
+        if (lua_isnil(L,-1)) { lua_pop(L,1); break; }
+        int v = 0; PaletteValue(L, -1, v); lua_pop(L, 1);
         stored->pixels[i] = static_cast<std::uint8_t>(v);
     }
     stored->id = rt->next_texture_id++;
     rt->render.vram_used += neededBytes;
+    lua_newtable(L);
+    PushVec2(L, Vec2{static_cast<float>(w), static_cast<float>(h)});
+    lua_setfield(L, -2, "size");
+    lua_newtable(L);
     auto* handle = static_cast<TextureHandle*>(lua_newuserdata(L, sizeof(TextureHandle)));
     handle->ptr = stored;
     handle->id = stored->id;
     luaL_getmetatable(L, "TextureMT");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "__texture_handle");
+    luaL_getmetatable(L, "TextureMT");
+    lua_setfield(L, -2, "__index");
+    lua_pushstring(L, "Texture"); lua_setfield(L, -2, "__metatable");
     lua_setmetatable(L, -2);
     return 1;
 }
 
 int lua_texture_setpixels(lua_State* L) {
     auto* tex = CheckTexture(L, 1);
-    luaL_checktype(L, 2, LUA_TTABLE);
-
+    if (!lua_istable(L, 2)) return RawError(L, "pixel data must be a table of colours");
     std::size_t offset = 0;
     if (!lua_isnoneornil(L, 3)) {
-        if (lua_istable(L, 3) || IsVector2(L, 3)) {
-            Vec2 point = TableToVec2(L, 3);
-            const int x = static_cast<int>(std::floor(point.x));
-            const int y = static_cast<int>(std::floor(point.y));
-            if (x < 0 || x >= tex->w || y < 0 || y >= tex->h) luaL_error(L, "setpixels offset out of range");
-            offset = static_cast<std::size_t>(y * tex->w + x);
-        } else {
-            const lua_Integer requestedOffset = luaL_checkinteger(L, 3);
-            if (requestedOffset < 0 || static_cast<std::uint64_t>(requestedOffset) > tex->pixels.size()) {
-                luaL_error(L, "setpixels offset out of range");
-            }
-            offset = static_cast<std::size_t>(requestedOffset);
-        }
+        const double n = lua_tonumber(L, 3);
+        if (lua_type(L, 3) != LUA_TNUMBER || !std::isfinite(n) || n < 0 || n != std::floor(n) || n > static_cast<double>(tex->pixels.size()))
+            return RawError(L, "texture offset must be a whole number of pixels from 0");
+        offset = static_cast<std::size_t>(n);
     }
-
-    const std::size_t len = lua_objlen(L, 2);
-    if (len > tex->pixels.size() - offset) luaL_error(L, "setpixels out of range");
+    std::size_t len = lua_objlen(L,2);
+    const std::size_t remaining = tex->pixels.size() - offset;
+    if (len > remaining) {
+        std::size_t prefix = 0;
+        for (; prefix < len && prefix <= remaining; ++prefix) {
+            lua_rawgeti(L,2,static_cast<int>(prefix+1)); bool missing=lua_isnil(L,-1); lua_pop(L,1);
+            if (missing) break;
+        }
+        if (prefix > remaining) {
+            PushFormatted(L, "texture data too large: data exceeds buffer by %d pixels.", static_cast<int>(len-remaining));
+            lua_error(L); return 0;
+        }
+        len = prefix;
+    }
     for (std::size_t i = 0; i < len; ++i) {
         lua_rawgeti(L, 2, static_cast<int>(i + 1));
-        int isnum = 0;
-        const lua_Integer value = lua_tointegerx(L, -1, &isnum);
-        lua_pop(L, 1);
-        if (!isnum || value < 0 || value > 255) luaL_error(L, "texture pixel must be an integer from 0 to 255");
-        tex->pixels[offset + i] = static_cast<std::uint8_t>(value);
+        if (lua_isnil(L,-1)) { lua_pop(L,1); len=i; break; }
+        int v = 0; PaletteValue(L, -1, v); lua_pop(L, 1);
+        tex->pixels[offset + i] = static_cast<std::uint8_t>(v);
     }
     if (len != 0) {
         const std::size_t first = offset / static_cast<std::size_t>(tex->w);
@@ -916,7 +982,7 @@ int lua_texture_setpixels(lua_State* L) {
     auto* rt = GetRuntime(L);
     const bool duplicate = tex->last_set_frame == rt->frame_index;
     tex->last_set_frame = rt->frame_index;
-    if (duplicate && !rt->fullspeed_functions) {
+    if (duplicate) {
         // Device pacing is independent of Lua CPU accounting.
         auto* cpu = CurrentCpu(rt, L);
         if (cpu && lua_isyieldable(L)) {
@@ -929,14 +995,14 @@ int lua_texture_setpixels(lua_State* L) {
 
 int lua_texture_setpixel(lua_State* L) {
     auto* tex = CheckTexture(L, 1);
-    const int x = luaL_checkinteger(L, 2);
-    const int y = luaL_checkinteger(L, 3);
-    const lua_Integer value = luaL_checkinteger(L, 4);
-    if (value < 0 || value > 255) luaL_error(L, "texture pixel must be an integer from 0 to 255");
-    if (x < 0 || y < 0 || x >= tex->w || y >= tex->h) {
-        lua_pushboolean(L, 0);
-        return 1;
+    if (lua_type(L, 2) != LUA_TNUMBER || lua_type(L, 3) != LUA_TNUMBER)
+        return RawError(L, "SetPixel expects x, y and a colour");
+    const double dx = lua_tonumber(L, 2), dy = lua_tonumber(L, 3);
+    int value = 0;
+    if (!PaletteValue(L, 4, value) || !std::isfinite(dx) || !std::isfinite(dy) || dx < 0 || dy < 0 || dx >= tex->w || dy >= tex->h) {
+        lua_pushboolean(L, 0); return 1;
     }
+    const int x = static_cast<int>(dx), y = static_cast<int>(dy);
     tex->pixels[static_cast<std::size_t>(y * tex->w + x)] = static_cast<std::uint8_t>(value);
     tex->dirty_rows[static_cast<std::size_t>(y)] = 1;
     tex->dirty = true;
@@ -946,20 +1012,18 @@ int lua_texture_setpixel(lua_State* L) {
 
 int lua_texture_getpixel(lua_State* L) {
     auto* tex = CheckTexture(L, 1);
-    const int x = luaL_checkinteger(L, 2);
-    const int y = luaL_checkinteger(L, 3);
-    if (x < 0 || y < 0 || x >= tex->w || y >= tex->h) {
-        lua_pushnil(L);
-        return 1;
-    }
+    if (lua_type(L, 2) != LUA_TNUMBER || lua_type(L, 3) != LUA_TNUMBER) return RawError(L, "GetPixel expects x and y");
+    const double dx = lua_tonumber(L, 2), dy = lua_tonumber(L, 3);
+    if (!std::isfinite(dx) || !std::isfinite(dy) || dx < 0 || dy < 0 || dx >= tex->w || dy >= tex->h) { lua_pushnil(L); return 1; }
+    const int x = static_cast<int>(dx), y = static_cast<int>(dy);
     lua_pushinteger(L, tex->pixels[static_cast<std::size_t>(y * tex->w + x)]);
     return 1;
 }
 
 int lua_texture_fill(lua_State* L) {
     auto* tex = CheckTexture(L, 1);
-    const lua_Integer value = luaL_checkinteger(L, 2);
-    if (value < 0 || value > 255) luaL_error(L, "texture colour must be an integer from 0 to 255");
+    int value = 0;
+    if (!PaletteValue(L, 2, value)) return RawError(L, "fill colour must be a palette colour from 0 to 255");
     std::fill(tex->pixels.begin(), tex->pixels.end(), static_cast<std::uint8_t>(value));
     std::fill(tex->dirty_rows.begin(), tex->dirty_rows.end(), 1);
     tex->dirty = true;
@@ -1034,7 +1098,7 @@ static Sprite* AcquireSpriteSlot(Runtime* rt) {
 int lua_sprite_new(lua_State* L) {
     auto* rt = GetRuntime(L);
     auto* tex = CheckTexture(L, 1);
-    Vec2 size{static_cast<float>(tex->w), static_cast<float>(std::min(tex->h, 82))};
+    Vec2 size{static_cast<float>(tex->w), static_cast<float>(tex->h)};
     if (!lua_isnoneornil(L, 2)) {
         if (!lua_istable(L, 2) && !IsVector2(L, 2)) {
             luaL_error(L, "sprite size must be vector2");
@@ -1053,8 +1117,8 @@ int lua_sprite_new(lua_State* L) {
     if (!IsFiniteVec2(size) || size.x <= 0.0f || size.y <= 0.0f) {
         luaL_error(L, "sprite size must be finite and positive");
     }
-    if (size.x > 8.0f || size.y > 82.0f) {
-        luaL_error(L, "sprite too large (max 8x82)");
+    if (size.x > 8.0f || size.y > 128.0f) {
+        luaL_error(L, "sprite too large (max 8x128)");
     }
     if (!IsBoundedVec2(pos, kMaxSpriteCoordinate)) {
         luaL_error(L, "sprite position must be finite and within supported bounds");
@@ -1075,9 +1139,10 @@ int lua_sprite_new(lua_State* L) {
     stored->offset = {0, 0};
     stored->tilescale = {1, 1};
     stored->scaletype = 1;
-    stored->zindex = 0;
+    stored->zindex = 1;
     stored->opacity = 1.0f;
     stored->visible = true;
+    rt->graphics_requested = true;
     auto* ud = static_cast<SpriteHandle*>(lua_newuserdata(L, sizeof(SpriteHandle)));
     ud->ptr = stored;
     ud->id = stored->id;
@@ -1104,29 +1169,14 @@ int lua_sprite_clone(lua_State* L) {
     if (rt->next_sprite_id <= 0 || rt->next_sprite_id == (std::numeric_limits<int>::max)()) {
         luaL_error(L, "sprite id space exhausted");
     }
+    const Sprite source = *sp;
     Sprite* stored = AcquireSpriteSlot(rt);
     if (!stored) {
         luaL_error(L, "sprite storage exhausted");
     }
-    const int sourceId = sp->id;
-    *stored = *sp;
+    *stored = source;
     stored->id = rt->next_sprite_id++;
-    PushSpriteCustomTable(L, sourceId, false);
-    if (lua_istable(L, -1)) {
-        PushSpriteCustomTable(L, stored->id, true);
-        const int dstTable = lua_gettop(L);
-        const int srcTable = dstTable - 1;
-        lua_pushnil(L);
-        while (lua_next(L, srcTable) != 0) {
-            lua_pushvalue(L, -2);
-            lua_pushvalue(L, -2);
-            lua_rawset(L, dstTable);
-            lua_pop(L, 1);
-        }
-        lua_pop(L, 2);
-    } else {
-        lua_pop(L, 1);
-    }
+    stored->scale = {1,1};
     auto* ud = static_cast<SpriteHandle*>(lua_newuserdata(L, sizeof(SpriteHandle)));
     ud->ptr = stored;
     ud->id = stored->id;
@@ -1146,6 +1196,11 @@ int lua_sprite_index(lua_State* L) {
         return 1;
     }
     lua_pop(L, 2);  // pop nil and metatable
+    if (strcmp(key, "visible") == 0) {
+        PushSpriteCustomTable(L, sp->id, false);
+        if (lua_istable(L, -1)) { lua_getfield(L, -1, "visible"); if (!lua_isnil(L, -1)) return 1; lua_pop(L, 1); }
+        lua_pushnil(L); return 1;
+    }
     if (strcmp(key, "position") == 0) return PushVec2(L, sp->position);
     if (strcmp(key, "scale") == 0) return PushVec2(L, sp->scale);
     if (strcmp(key, "offset") == 0) return PushVec2(L, sp->offset);
@@ -1179,11 +1234,15 @@ int lua_sprite_index(lua_State* L) {
 int lua_sprite_newindex(lua_State* L) {
     auto* sp = CheckSprite(L, 1);
     const char* key = luaL_checkstring(L, 2);
+    if (strcmp(key, "visible") == 0) {
+        sp->visible=lua_toboolean(L,3);
+        PushSpriteCustomTable(L, sp->id, true); lua_pushvalue(L, 3); lua_setfield(L, -2, "visible"); lua_pop(L,1); return 0;
+    }
+    if (strcmp(key, "size") == 0 || strcmp(key, "absolutesize") == 0) return 0;
     if (strcmp(key, "position") == 0) {
         Vec2 v;
-        if (!ParseVec2Internal(L, 3, v)) {
-            luaL_error(L, "position must be vector2");
-        }
+        if (!IsVector2(L, 3)) { PushFormatted(L, "sprite position takes a vector2 (got %s)", lua_typename(L, lua_type(L,3))); lua_error(L); return 0; }
+        v = TableToVec2(L,3);
         if (!IsBoundedVec2(v, kMaxSpriteCoordinate)) {
             luaL_error(L, "position must be finite and within supported bounds");
         }
@@ -1192,20 +1251,18 @@ int lua_sprite_newindex(lua_State* L) {
     }
     if (strcmp(key, "scale") == 0) {
         Vec2 v;
-        if (!ParseVec2Internal(L, 3, v)) {
-            luaL_error(L, "scale must be vector2");
-        }
-        if (!IsBoundedVec2(v, kMaxSpriteScale) || v.x <= 0.0f || v.y <= 0.0f) {
-            luaL_error(L, "scale must be finite and positive");
+        if (!IsVector2(L, 3)) { PushFormatted(L, "sprite scale takes a vector2 (got %s)", lua_typename(L, lua_type(L,3))); lua_error(L); return 0; }
+        v = TableToVec2(L,3);
+        if (!IsBoundedVec2(v, kMaxSpriteScale)) {
+            luaL_error(L, "scale must be finite and within supported bounds");
         }
         sp->scale = v;
         return 0;
     }
     if (strcmp(key, "offset") == 0) {
         Vec2 v;
-        if (!ParseVec2Internal(L, 3, v)) {
-            luaL_error(L, "offset must be vector2");
-        }
+        if (!IsVector2(L, 3)) { PushFormatted(L, "Unable to assign property ImageRectOffset. Vector2 expected, got %s", lua_typename(L, lua_type(L,3))); lua_error(L); return 0; }
+        v = TableToVec2(L,3);
         if (!IsBoundedVec2(v, kMaxSpriteCoordinate)) {
             luaL_error(L, "offset must be finite and within supported bounds");
         }
@@ -1224,20 +1281,18 @@ int lua_sprite_newindex(lua_State* L) {
         return 0;
     }
     if (strcmp(key, "scaletype") == 0) {
-        const lua_Integer mode = luaL_checkinteger(L, 3);
-        if (mode != 1 && mode != 2) luaL_error(L, "scaletype must be 1 (stretch) or 2 (tile)");
-        sp->scaletype = static_cast<int>(mode);
+        if (lua_type(L,3) == LUA_TNUMBER) sp->scaletype = lua_tonumber(L,3) <= 1 ? 1 : 2;
         return 0;
     }
     if (strcmp(key, "zindex") == 0) {
-        const lua_Integer zindex = luaL_checkinteger(L, 3);
-        if (zindex < -128 || zindex > 128) {
-            luaL_error(L, "zindex must be between -128 and 128");
+        if (lua_type(L,3) != LUA_TNUMBER) {
+            PushFormatted(L, "ServerScriptService.Components.Components.Plug and Play.Games.Terminal.Library.Sprite:210: invalid argument #1 to 'clamp' (number expected, got %s)", lua_typename(L,lua_type(L,3))); lua_error(L); return 0;
         }
-        sp->zindex = static_cast<int>(zindex);
+        const double n = lua_tonumber(L,3);
+        sp->zindex = std::isnan(n) ? 0 : static_cast<int>(std::clamp(n,-128.0,128.0));
         return 0;
     }
-    if (lua_isfunction(L, 3)) luaL_error(L, "sprite custom fields cannot store functions");
+    if (lua_isfunction(L, 3)) return RawError(L, "sprite fields hold plain data: numbers, strings, vectors, plain tables. Make a new sprite to show another texture.");
     PushSpriteCustomTable(L, sp->id, true);
     lua_pushvalue(L, 2);
     lua_pushvalue(L, 3);
@@ -1255,10 +1310,30 @@ int lua_render_vram(lua_State* L) {
     return 2;
 }
 
+// Invalid Lua property values remain readable but never enter the host palette lookup.
+void SaveRenderOverride(lua_State* L, const char* key, bool store) {
+    lua_getfield(L,LUA_REGISTRYINDEX,"__render_overrides");
+    if (!lua_istable(L,-1)) {
+        lua_pop(L,1); lua_newtable(L); lua_pushvalue(L,-1); lua_setfield(L,LUA_REGISTRYINDEX,"__render_overrides");
+    }
+    if(store) lua_pushvalue(L,3); else lua_pushnil(L);
+    lua_setfield(L,-2,key); lua_pop(L,1);
+}
+bool PushRenderOverride(lua_State* L, const char* key) {
+    lua_getfield(L,LUA_REGISTRYINDEX,"__render_overrides");
+    if(lua_istable(L,-1)) {
+        lua_getfield(L,-1,key);
+        if(!lua_isnil(L,-1)) {lua_remove(L,-2); return true;}
+        lua_pop(L,1);
+    }
+    lua_pop(L,1); return false;
+}
+
 // render getter/setter
 int lua_render_index(lua_State* L) {
     auto* rt = GetRuntime(L);
     const char* key = luaL_checkstring(L, 2);
+    if (PushRenderOverride(L,key)) return 1;
     if (strcmp(key, "text") == 0) {
         lua_pushboolean(L, rt->render.text);
         return 1;
@@ -1268,7 +1343,7 @@ int lua_render_index(lua_State* L) {
         return 1;
     }
     if (strcmp(key, "priority") == 0) {
-        lua_pushinteger(L, rt->render.priority);
+        lua_pushnumber(L, rt->render.priority);
         return 1;
     }
     if (strcmp(key, "textbg") == 0) {
@@ -1287,41 +1362,50 @@ int lua_render_index(lua_State* L) {
         lua_pushcfunction(L, lua_render_vram, "render_vram");
         return 1;
     }
-    luaL_error(L, "unknown render field");
-    return 0;
+    lua_pushnil(L); return 1;
 }
 
 int lua_render_newindex(lua_State* L) {
     auto* rt = GetRuntime(L);
     const char* key = luaL_checkstring(L, 2);
     if (strcmp(key, "text") == 0) {
+        SaveRenderOverride(L,key,lua_type(L,3)!=LUA_TBOOLEAN);
         rt->render.text = lua_toboolean(L, 3);
         return 0;
     }
     if (strcmp(key, "graphics") == 0) {
+        SaveRenderOverride(L,key,lua_type(L,3)!=LUA_TBOOLEAN);
         rt->render.graphics = lua_toboolean(L, 3);
+        if(rt->render.graphics) rt->graphics_requested=true;
         return 0;
     }
     if (strcmp(key, "priority") == 0) {
-        rt->render.priority = luaL_checkinteger(L, 3);
+        if (lua_type(L,3) != LUA_TNUMBER) {
+            PushFormatted(L, "ServerScriptService.Components.Components.Plug and Play.Games.Terminal.Library.Render:55: invalid argument #1 to 'clamp' (number expected, got %s)", lua_typename(L,lua_type(L,3))); lua_error(L); return 0;
+        }
+        rt->render.priority = std::clamp(lua_tonumber(L,3),-128.0,128.0);
         return 0;
     }
     if (strcmp(key, "textbg") == 0) {
-        const lua_Integer value = luaL_checkinteger(L, 3);
-        if (value < 0 || value > 255) luaL_error(L, "textbg must be a palette index from 0 to 255");
-        rt->render.textbg = static_cast<std::uint8_t>(value);
+        int value=0;
+        const bool valid=PaletteValue(L,3,value);
+        SaveRenderOverride(L,key,!valid);
+        if(valid) rt->render.textbg = static_cast<std::uint8_t>(value);
         return 0;
     }
     if (strcmp(key, "graphicsbg") == 0) {
-        const lua_Integer value = luaL_checkinteger(L, 3);
-        if (value < 0 || value > 255) luaL_error(L, "graphicsbg must be a palette index from 0 to 255");
-        rt->render.graphicsbg = static_cast<std::uint8_t>(value);
+        int value=0;
+        const bool valid=PaletteValue(L,3,value);
+        SaveRenderOverride(L,key,!valid);
+        if(valid) rt->render.graphicsbg = static_cast<std::uint8_t>(value);
+        rt->graphics_requested=true;
         return 0;
     }
     if (strcmp(key, "textcolour") == 0) {
-        const lua_Integer value = luaL_checkinteger(L, 3);
-        if (value < 0 || value > 255) luaL_error(L, "textcolour must be a palette index from 0 to 255");
-        rt->render.textcolour = static_cast<std::uint8_t>(value);
+        int value=0;
+        const bool valid=PaletteValue(L,3,value);
+        SaveRenderOverride(L,key,!valid);
+        if(valid) rt->render.textcolour = static_cast<std::uint8_t>(value);
         return 0;
     }
     luaL_error(L, "unknown render field");
@@ -1331,10 +1415,9 @@ int lua_render_newindex(lua_State* L) {
 // sound.Play(channel, note, volume, duty)
 int lua_sound_play(lua_State* L) {
     auto* rt = GetRuntime(L);
-    int ch = luaL_checkinteger(L, 1);
-    if (ch < 1 || ch > 5) {
-        luaL_error(L, "channel 1-5 only");
-    }
+    const double channel = lua_tonumber(L,1);
+    if (lua_type(L,1)!=LUA_TNUMBER || !std::isfinite(channel) || channel<1 || channel>5 || channel!=std::floor(channel)) return 0;
+    int ch = static_cast<int>(channel);
     // Channel 5 (sample) is currently unsupported in emulator audio. Keep it as a no-op
     // so scripts that probe/trigger sample playback do not crash.
     if (ch == 5) {
@@ -1342,7 +1425,13 @@ int lua_sound_play(lua_State* L) {
     }
     double freq = 0.0;
     if (!lua_isnoneornil(L, 2)) {
-        if (lua_isstring(L, 2)) freq = NoteToFrequency(lua_tostring(L, 2));
+        if (lua_type(L,2)==LUA_TSTRING) {
+            const char* note=lua_tostring(L,2); freq=NoteToFrequency(note);
+            if(freq==0.0 && !lua_isnumber(L,2)) {
+                PushFormatted(L,"unknown note '%s', notes are c0 to b8 (eg. \"c4\", \"a#3\") or a frequency in hz",note);
+                lua_error(L); return 0;
+            }
+        }
         else freq = lua_tonumber(L, 2) * kPitchScale;
     }
     double volume = ClampChannelVolume(luaL_optnumber(L, 3, 1.0));
@@ -1375,10 +1464,9 @@ int lua_sound_play(lua_State* L) {
 // sound.Mod(channel, note?, volume?, duty?)
 int lua_sound_mod(lua_State* L) {
     auto* rt = GetRuntime(L);
-    int ch = luaL_checkinteger(L, 1);
-    if (ch < 1 || ch > 5) {
-        luaL_error(L, "channel 1-5 only");
-    }
+    const double channel = lua_tonumber(L,1);
+    if (lua_type(L,1)!=LUA_TNUMBER || !std::isfinite(channel) || channel<1 || channel>5 || channel!=std::floor(channel)) return 0;
+    int ch = static_cast<int>(channel);
     if (ch == 5) {
         return 0;
     }
@@ -1417,7 +1505,7 @@ int lua_os_makefile(lua_State* L) {
     size_t contentsLen = 0;
     const char* contents = luaL_checklstring(L, 2, &contentsLen);
     const auto path = ResolveRuntimePath(rt, name);
-    if (!path || !WriteTextFile(*path, std::string(contents, contentsLen))) {
+    if (!path || !FileMetadata::write(rt->fs_root,*path, std::string(contents, contentsLen))) {
         luaL_error(L, "unable to write file inside the virtual filesystem");
     }
     // Commodiesel scripts expect os.makefile to return the written file name.
@@ -1427,7 +1515,8 @@ int lua_os_makefile(lua_State* L) {
 
 int lua_os_readfile(lua_State* L) {
     auto* rt = GetRuntime(L);
-    std::string name = luaL_checkstring(L, 1);
+    if (lua_type(L,1) != LUA_TSTRING) return RawError(L,"attempt to do file read operation with an invalid file name");
+    std::string name = lua_tostring(L,1);
     const auto path = ResolveRuntimePath(rt, name);
     std::string contents;
     if (!path || !ReadTextFile(*path, contents)) {
@@ -1445,13 +1534,15 @@ int lua_os_deletefile(lua_State* L) {
     const auto path = ResolveRuntimePath(rt, name);
     std::error_code ec;
     const bool removed = path && std::filesystem::remove(*path, ec);
+    if(removed&&!ec) FileMetadata::removed(rt->fs_root,*path);
     lua_pushboolean(L, removed && !ec);
     return 1;
 }
 
 int lua_os_isdir(lua_State* L) {
     auto* rt = GetRuntime(L);
-    const std::string name = luaL_checkstring(L, 1);
+    if (lua_type(L,1) != LUA_TSTRING) return RawError(L,"attempt to check a folder with an invalid path");
+    const std::string name = lua_tostring(L,1);
     const auto path = ResolveRuntimePath(rt, name);
     std::error_code ec;
     lua_pushboolean(L, path && std::filesystem::is_directory(*path, ec) && !ec);
@@ -1474,13 +1565,13 @@ int lua_os_makedir(lua_State* L) {
 
 int lua_os_listfiles(lua_State* L) {
     auto* rt = GetRuntime(L);
-    const std::string requested = lua_isnoneornil(L, 1) ? "." : luaL_checkstring(L, 1);
+    if (!lua_isnoneornil(L,1) && lua_type(L,1) != LUA_TSTRING) return RawError(L,"attempt to list files with an invalid path");
+    const std::string requested = lua_isnoneornil(L, 1) ? "." : lua_tostring(L, 1);
     const auto path = ResolveRuntimePath(rt, requested);
-    if (!path) {
-        lua_newtable(L);
-        return 1;
-    }
     std::error_code ec;
+    if (!path || !std::filesystem::is_directory(*path,ec) || ec) {
+        PushFormatted(L,"folder '%s' does not exist",requested.c_str()); lua_error(L); return 0;
+    }
     std::vector<std::string> names;
     for (std::filesystem::directory_iterator it(*path, ec), end; !ec && it != end; it.increment(ec)) {
         std::string name = it->path().filename().string();
@@ -1558,26 +1649,43 @@ int lua_os_getclock(lua_State* L) {
 }
 
 int lua_os_cls(lua_State* L) {
-    (void)L;
-    std::cout << "\x1B[2J\x1B[H";
+    GetRuntime(L)->terminal.clear();
     return 0;
 }
 
 int lua_print(lua_State* L) {
-    // Stock Commodiesel prints each argument on its own line.
-    const int n = lua_gettop(L);
-    if (n == 0) {
-        std::cout << "\n";
-        return 0;
-    }
-    for (int i = 1; i <= n; ++i) {
-        size_t len = 0;
-        const char* text = luaL_tolstring(L, i, &len);
-        if (text) std::cout.write(text, static_cast<std::streamsize>(len));
-        lua_pop(L, 1);
-        std::cout << "\n";
+    auto* rt=GetRuntime(L);
+    const int n=lua_gettop(L);
+    if(n==0) TerminalPrint(*rt,"");
+    for(int i=1;i<=n;++i) {
+        size_t len=0; const char* text=luaL_tolstring(L,i,&len);
+        TerminalPrint(*rt,text?std::string_view(text,len):std::string_view());
+        lua_pop(L,1);
     }
     return 0;
+}
+
+int lua_os_setline(lua_State* L) {
+    auto* rt=GetRuntime(L);
+    const double n=lua_tonumber(L,1);
+    if(lua_type(L,1)!=LUA_TNUMBER || !std::isfinite(n) || n<1 || n>500 || n!=std::floor(n) || lua_type(L,2)!=LUA_TSTRING)
+        return RawError(L,"attempt to set an invalid line, rows go from 1 to 500");
+    const int row=static_cast<int>(n);
+    size_t length=0;const char* text=lua_tolstring(L,2,&length);
+    if(!rt->terminal.setLine(row,std::string_view(text,length))) return RawError(L,"setline text can not contain line breaks");
+    return 0;
+}
+
+int lua_os_input(lua_State* L) {
+    auto* rt=GetRuntime(L);auto* cpu=CurrentCpu(rt,L);
+    if(!cpu||!lua_isyieldable(L)) luaL_error(L,"input requires a yieldable scheduled thread");
+    if(rt->input_waiter) luaL_error(L,"another thread is waiting for input");
+    if(rt->terminal.editing) luaL_error(L,"cannot request input while editing a file");
+    size_t length=0;const char* prompt=luaL_optlstring(L,1,"",&length);
+    if(length) TerminalPrint(*rt,std::string_view(prompt,length));
+    rt->input_waiter=L;rt->input_reply_ready=false;
+    rt->terminal.prompt="input>";rt->terminal.changed();
+    return lua_yield(L,0);
 }
 
 int lua_table_clone(lua_State* L) {
@@ -1596,6 +1704,41 @@ int lua_table_clone(lua_State* L) {
         lua_setmetatable(L, outIdx);
     }
     return 1;
+}
+
+// Only used if the bundled Luau revision does not already expose these
+// native table visitors. A non-nil callback result terminates iteration.
+int lua_table_foreach(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    lua_settop(L, 2);
+    lua_pushnil(L);
+    while (lua_next(L, 1) != 0) {
+        lua_pushvalue(L, 2);
+        lua_pushvalue(L, -3); // key
+        lua_pushvalue(L, -3); // value
+        lua_call(L, 2, 1);
+        if (!lua_isnil(L, -1)) return 1;
+        lua_pop(L, 2); // result and value, keep key
+    }
+    return 0;
+}
+
+int lua_table_foreachi(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    lua_settop(L, 2);
+    const auto n = lua_objlen(L, 1);
+    for (std::size_t i = 1; i <= n; ++i) {
+        lua_pushvalue(L, 2);
+        lua_pushinteger(L, static_cast<lua_Integer>(i));
+        lua_rawgeti(L, 1, static_cast<int>(i));
+        if (lua_isnil(L,-1)) { lua_pop(L,3); break; }
+        lua_call(L, 2, 1);
+        if (!lua_isnil(L, -1)) return 1;
+        lua_pop(L, 1);
+    }
+    return 0;
 }
 
 // GPIO
@@ -1711,7 +1854,8 @@ int lua_task_spawn(lua_State* L) {
 // task.delay(seconds, callback)
 int lua_task_delay(lua_State* L) {
     auto* rt = GetRuntime(L);
-    double sec = luaL_checknumber(L, 1);
+    if (lua_type(L,1)!=LUA_TNUMBER) return RawError(L,"task.delay expects a number of seconds");
+    double sec = lua_tonumber(L, 1);
     luaL_checktype(L, 2, LUA_TFUNCTION);
     if (rt && rt->stop_script_requested) return 0;
     if (!std::isfinite(sec) || sec > kMaxWaitSeconds) {
@@ -1745,7 +1889,7 @@ int lua_task_delay(lua_State* L) {
 
 int lua_task_cancel(lua_State* L) {
     auto* rt = GetRuntime(L);
-    luaL_checktype(L, 1, LUA_TTHREAD);
+    if (lua_type(L,1)!=LUA_TTHREAD) { PushFormatted(L,"invalid argument #1 to 'cancel' (thread expected, got %s)",lua_typename(L,lua_type(L,1))); lua_error(L); return 0; }
     lua_State* thr = lua_tothread(L, 1);
     for (auto& t : rt->tasks) {
         if (t.thread == thr) t.cancelled = true;
@@ -1883,8 +2027,27 @@ void RegisterBindings(Runtime& rt) {
     // Roblox compatibility: Luau can miss table.clone depending on build flags.
     lua_getglobal(L, "table");
     if (lua_istable(L, -1)) {
-        lua_pushcfunction(L, lua_table_clone, "table_clone");
-        lua_setfield(L, -2, "clone");
+        lua_getfield(L, -1, "clone");
+        const bool missingClone = lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (missingClone) {
+            lua_pushcfunction(L, lua_table_clone, "table_clone");
+            lua_setfield(L, -2, "clone");
+        }
+        lua_getfield(L, -1, "foreach");
+        const bool missingForeach = lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (missingForeach) {
+            lua_pushcfunction(L, lua_table_foreach, "table_foreach");
+            lua_setfield(L, -2, "foreach");
+        }
+        lua_getfield(L, -1, "foreachi");
+        const bool missingForeachi = lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (missingForeachi) {
+            lua_pushcfunction(L, lua_table_foreachi, "table_foreachi");
+            lua_setfield(L, -2, "foreachi");
+        }
     }
     lua_pop(L, 1);
     lua_callbacks(L)->userdata = &rt;
@@ -2094,6 +2257,10 @@ void RegisterBindings(Runtime& rt) {
     lua_setfield(L, -2, "getclock");
     lua_pushcfunction(L, lua_os_cls, "os_cls");
     lua_setfield(L, -2, "cls");
+    lua_pushcfunction(L, lua_os_setline, "os_setline");
+    lua_setfield(L, -2, "setline");
+    lua_pushcfunction(L, lua_os_input, "os_input");
+    lua_setfield(L, -2, "input");
     lua_pop(L, 1);
 
     // gpio
@@ -2314,11 +2481,13 @@ void PumpEvents(Runtime& rt) {
         } else if (!SDL_PollEvent(&e)) {
             break;
         }
-        if (e.type == SDL_EVENT_QUIT ||
-            (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && rt.window &&
-             e.window.windowID == SDL_GetWindowID(rt.window))) {
+        if (HandleTerminalEvent(rt,e)) continue;
+        if (e.type == SDL_EVENT_QUIT) {
             rt.running = false;
+        } else if(e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED && rt.window && e.window.windowID==SDL_GetWindowID(rt.window)) {
+            RequestScriptStop(&rt,"stopped");
         } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
+            if(!rt.window || e.key.windowID!=SDL_GetWindowID(rt.window)) continue;
             bool pressed = (e.type == SDL_EVENT_KEY_DOWN);
             if (pressed && (e.key.key == SDLK_F10 ||
                             (e.key.key == 'c' && (e.key.mod & SDL_KMOD_CTRL)))) {
@@ -2409,12 +2578,7 @@ void RenderFrame(Runtime& rt) {
     SDL_SetRenderDrawColor(rt.renderer, 0, 0, 0, 255);
     SDL_RenderClear(rt.renderer);
 
-    if (!rt.render.graphics) {
-        SDL_RenderPresent(rt.renderer);
-        return;
-    }
-
-    const std::uint32_t bg = PaletteIndexToARGB(rt.render.graphicsbg);
+    const std::uint32_t bg = rt.render.graphics ? PaletteIndexToARGB(rt.render.graphicsbg) : 0u;
     SDL_SetRenderDrawColor(rt.renderer, static_cast<Uint8>((bg >> 16) & 0xFFu),
                            static_cast<Uint8>((bg >> 8) & 0xFFu), static_cast<Uint8>(bg & 0xFFu), 255);
     SDL_RenderFillRect(rt.renderer, &screenRect);
@@ -2427,6 +2591,15 @@ void RenderFrame(Runtime& rt) {
         static_cast<int>(std::ceil(screenRect.w)),
         static_cast<int>(std::ceil(screenRect.h))};
     SDL_SetRenderClipRect(rt.renderer, &framebufferClip);
+
+    // Text is composited above the graphics background and below opaque sprite pixels.
+    // Palette index zero in textbg preserves the graphics background through empty pixels.
+    DrawTerminalOverlay(rt,screenRect);
+    if(!rt.render.graphics) {
+        SDL_SetRenderClipRect(rt.renderer,nullptr);
+        SDL_RenderPresent(rt.renderer);
+        return;
+    }
 
     // Reuse one vector every frame rather than allocating a fresh draw list.
     rt.draw_scratch.clear();
@@ -2462,7 +2635,7 @@ void RenderFrame(Runtime& rt) {
         // framebuffer. Keep the 2048-pixel-per-frame limit shared by every texture.
         for (int row = 0; row < tex->h; ++row) {
             if (!tex->dirty_rows[static_cast<std::size_t>(row)]) continue;
-            if (!rt.fullspeed_functions && rt.upload_pixels_left < tex->w) break;
+            if (rt.upload_pixels_left < tex->w) break;
             std::array<std::uint32_t, 8u> upload{};
             for (int x = 0; x < tex->w; ++x) {
                 const int index = row * tex->w + x;
@@ -2474,7 +2647,7 @@ void RenderFrame(Runtime& rt) {
                 return false;
             }
             tex->dirty_rows[static_cast<std::size_t>(row)] = 0;
-            if (!rt.fullspeed_functions) rt.upload_pixels_left -= tex->w;
+            rt.upload_pixels_left -= tex->w;
         }
         tex->dirty = std::any_of(tex->dirty_rows.begin(), tex->dirty_rows.end(),
                                  [](std::uint8_t d) { return d != 0; });
@@ -2568,8 +2741,8 @@ void RenderFrame(Runtime& rt) {
                                 static_cast<float>(srcW), static_cast<float>(srcH)};
             const SDL_FRect dst{screenRect.x + sp->position.x * presentationScale,
                                 screenRect.y + std::floor(sp->position.y * presentationScale),
-                                static_cast<float>(srcW) * sp->scale.x * presentationScale,
-                                static_cast<float>(srcH) * sp->scale.y * presentationScale};
+                                static_cast<float>(sp->base_w) * sp->scale.x * presentationScale,
+                                static_cast<float>(sp->base_h) * sp->scale.y * presentationScale};
             SDL_RenderTexture(rt.renderer, tex->gpu, &src, &dst);
         }
     }

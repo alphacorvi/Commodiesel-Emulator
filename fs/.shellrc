@@ -1,0 +1,7 @@
+# shell settings. saving this file runs it, so does 'source .shellrc'
+# one command per line, lines starting with # are skipped. some ideas:
+# set PROMPT $DIR $
+# set STATUS my computer
+# set TEXTCOLOUR 0x30
+# alias ll list /bin
+# alias again run game.lua

@@ -7,6 +7,37 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Standalone accounting regression target: no internet, SDL or Luau needed.
+option(COMMO_SCHEDULER_ONLY "Build only the dependency-free accounting tests" OFF)
+if(COMMO_SCHEDULER_ONLY)
+    enable_testing()
+    add_executable(scheduler_test tests/scheduler_test.cpp)
+    target_include_directories(scheduler_test PRIVATE src)
+    if(MSVC)
+        target_compile_options(scheduler_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(scheduler_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME scheduler_test COMMAND scheduler_test)
+    add_executable(terminal_test tests/terminal_test.cpp)
+    target_include_directories(terminal_test PRIVATE src)
+    if(MSVC)
+        target_compile_options(terminal_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(terminal_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME terminal_test COMMAND terminal_test)
+    add_executable(editor_metadata_test tests/editor_metadata_test.cpp src/file_utils.cpp)
+    target_include_directories(editor_metadata_test PRIVATE src)
+    if(MSVC)
+        target_compile_options(editor_metadata_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(editor_metadata_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME editor_metadata_test COMMAND editor_metadata_test)
+    return()
+endif()
+
 include(FetchContent)
 
 # If SDL3 is already installed, prefer it; otherwise fetch its official source.
@@ -48,6 +79,13 @@ add_library(bindings STATIC
     src/file_utils.cpp
     src/file_utils.hpp
     src/cpu_instrument.cpp
+    src/terminal.cpp
+    src/terminal.hpp
+    src/terminal_model.hpp
+    src/terminal_pixels.hpp
+    src/terminal_font.hpp
+    src/terminal_editor.hpp
+    src/file_metadata.hpp
     src/cpu_instrument.hpp
 )
 target_link_libraries(bindings
@@ -62,7 +100,7 @@ target_include_directories(bindings SYSTEM PRIVATE
     "${luau_SOURCE_DIR}/VM/include"
 )
 
-add_executable(commodiesel src/main.cpp)
+add_executable(commodiesel WIN32 src/main.cpp)
 target_link_libraries(commodiesel PRIVATE bindings Luau.Compiler)
 target_include_directories(commodiesel SYSTEM PRIVATE
     "${luau_SOURCE_DIR}/Ast/include"
@@ -97,6 +135,21 @@ if(BUILD_TESTING)
     add_executable(scheduler_test tests/scheduler_test.cpp)
     target_include_directories(scheduler_test PRIVATE src)
     add_test(NAME scheduler_test COMMAND scheduler_test)
+    add_executable(terminal_test tests/terminal_test.cpp)
+    target_include_directories(terminal_test PRIVATE src)
+    add_test(NAME terminal_test COMMAND terminal_test)
+    add_executable(editor_metadata_test tests/editor_metadata_test.cpp src/file_utils.cpp)
+    target_include_directories(editor_metadata_test PRIVATE src)
+    if(MSVC)
+        target_compile_options(editor_metadata_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(editor_metadata_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME editor_metadata_test COMMAND editor_metadata_test)
+    add_executable(gui_binding_test tests/gui_binding_test.cpp)
+    target_include_directories(gui_binding_test PRIVATE src)
+    target_link_libraries(gui_binding_test PRIVATE bindings Luau.Compiler)
+    add_test(NAME gui_binding_test COMMAND gui_binding_test)
     add_executable(instrument_test tests/instrument_test.cpp src/cpu_instrument.cpp)
     target_include_directories(instrument_test PRIVATE src)
     target_link_libraries(instrument_test PRIVATE Luau.Compiler Luau.Ast Luau.VM)
@@ -110,9 +163,13 @@ if(BUILD_TESTING)
         target_compile_options(scheduler_test PRIVATE /UNDEBUG)
         target_compile_options(instrument_test PRIVATE /UNDEBUG)
         target_compile_options(vm_preemption_test PRIVATE /UNDEBUG)
+        target_compile_options(terminal_test PRIVATE /UNDEBUG)
+        target_compile_options(gui_binding_test PRIVATE /UNDEBUG)
     else()
         target_compile_options(scheduler_test PRIVATE -UNDEBUG)
         target_compile_options(instrument_test PRIVATE -UNDEBUG)
         target_compile_options(vm_preemption_test PRIVATE -UNDEBUG)
+        target_compile_options(terminal_test PRIVATE -UNDEBUG)
+        target_compile_options(gui_binding_test PRIVATE -UNDEBUG)
     endif()
 endif()

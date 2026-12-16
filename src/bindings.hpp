@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "cpu_scheduler.hpp"
+#include "terminal.hpp"
 #include "lua.h"
 #include "lualib.h"
 
@@ -44,7 +45,7 @@ struct Sprite {
     Vec2 tilescale{1, 1};
     int base_w{0};
     int base_h{0};
-    int scaletype{1};  // 1=stretch,2=tile
+    int scaletype{1};  // 0/1=stretch,2=tile
     int zindex{0};
     float opacity{1.0f};
     bool visible{true};
@@ -53,10 +54,10 @@ struct Sprite {
 struct RenderState {
     bool text{true};
     bool graphics{true};
-    int priority{0};
+    double priority{0};
     std::uint8_t textbg{0x00};
     std::uint8_t graphicsbg{0x00};
-    std::uint8_t textcolour{0x0F};
+    std::uint8_t textcolour{0x00};
     std::size_t vram_used{0};
 };
 
@@ -112,6 +113,14 @@ struct Task {
 };
 
 struct Runtime {
+    TerminalModel terminal;
+    TerminalDisplay terminalDisplay;
+    bool graphics_requested{false};
+    bool headless_console{false};
+    lua_State* input_waiter{nullptr};
+    std::string input_reply;
+    bool input_reply_ready{false};
+    std::uint8_t shell_textcolour{0}, shell_textbg{1}, shell_graphicsbg{0};
     SDL_Window* window{nullptr};
     SDL_Renderer* renderer{nullptr};
     SDL_Texture* framebuf{nullptr};
@@ -122,10 +131,12 @@ struct Runtime {
     std::size_t base_vram_bytes{16 * 1024};
     std::size_t extra_vram_bytes{0};
     bool unlimited_vram{false};
-    bool fullspeed_functions{false}; // effective Turbo 600 + existing device/API bypass
     bool fullspeed_luau{false}; // no logical CPU limit; host preemption still enabled
-    int turbo{kTurboDefault}; // selected value; FULLSPEED temporarily overrides it
-    int effective_turbo() const { return EffectiveTurbo(turbo, fullspeed_functions); }
+    int turbo{kTurboDefault}; // selected value
+    int effective_turbo() const { return turbo; }
+    bool approximate_native_accounting{true}; // empirical callback model, optional strict comparison
+    NativeWatchdog native_watchdog;
+    lua_State* native_watchdog_thread{nullptr};
     unsigned interrupt_samples{0};
     std::uint64_t last_host_event_pump_ns{0};
     std::deque<SDL_Event> deferred_keyboard_events; // replay only outside active Lua calls
@@ -171,6 +182,7 @@ struct Runtime {
     // Lua main state
     lua_State* L{nullptr};
     lua_State* script_thread{nullptr};
+    std::string script_name;
     int script_thread_ref{-1};
     CpuSchedule script_cpu;
     bool stop_script_requested{false};

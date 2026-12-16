@@ -73,3 +73,12 @@ bool WriteTextFile(const std::filesystem::path& path, const std::string& content
     output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
     return static_cast<bool>(output);
 }
+
+std::string ReadShellPathArgument(std::istream& input) {
+    std::string path;
+    std::getline(input >> std::ws, path);
+    const auto end = path.find_last_not_of(" \t\r");
+    if (end == std::string::npos) return {};
+    path.resize(end + 1);
+    return path;
+}
