@@ -202,6 +202,7 @@ struct ShellResolution {
     int height = 82;
     std::uint8_t textcolour=0, textbg=1, graphicsbg=0;
     bool fullspeed_luau = false;
+    bool calibrated_timing = true;
     bool unlimited_vram = false;
     std::size_t vram_kb = 16;
     std::map<std::string,std::string> env;
@@ -234,6 +235,11 @@ static ShellResolution ReadOrCreateShellResolution(const std::filesystem::path& 
         }
         if (key == "FULLSPEED") {
             // Legacy option intentionally retired; it must not override Turbo or device pacing.
+            continue;
+        }
+        if(key=="CPU_TIMING"){
+            if(value=="calibrated"||value=="logical")resolution.calibrated_timing=value=="calibrated";
+            else std::cerr<<"Ignoring invalid CPU_TIMING "<<value<<'\n';
             continue;
         }
         if (key == "FULLSPEED_LUAU") {
@@ -327,6 +333,7 @@ static void ResetRuntime(Runtime& rt) {
     rt.script_thread = nullptr;
     rt.script_thread_ref = LUA_NOREF;
     rt.script_cpu = {};
+    rt.timing_profiles.clear();
     rt.active_cpu = nullptr;
     rt.active_thread = nullptr;
     rt.last_host_event_pump_ns = 0;
@@ -438,7 +445,7 @@ static int ResumeScheduled(Runtime& rt, lua_State* thread, CpuSchedule& cpu, int
         rt.input_waiter=nullptr;rt.input_reply_ready=false;rt.input_reply.clear();
         rt.terminal.prompt="shell:"+rt.fs_dir+">";rt.terminal.changed();
     }
-    cpu.begin_slice(now);
+    cpu.begin_slice(now,rt.frame_index,rt.calibrated_timing&&!rt.fullspeed_luau);
     rt.interrupt_samples = 0;
     rt.active_thread = thread;
     rt.active_cpu = &cpu;
@@ -480,7 +487,9 @@ static bool RunScript(Runtime& rt, const std::filesystem::path& path, const std:
     Luau::CompileOptions opts;
     std::string bytecode;
     try {
-        bytecode = Luau::compile(rt.fullspeed_luau ? code : InstrumentCommodieselCycles(code), opts);
+        rt.timing_profiles.clear();
+        rt.timing_profiles.setTurbo(rt.turbo);
+        bytecode = Luau::compile(rt.fullspeed_luau ? code : InstrumentCommodieselCycles(code,rt.timing_for_compile()), opts);
     } catch (const Luau::CompileError& e) {
         std::cerr << e.what() << "\n";
         StopActiveScript(rt);
@@ -667,7 +676,28 @@ static void ShellLoop(Runtime& rt) {
         while (rt.L && rt.running && !rt.stop_script_requested &&
                SDL_GetPerformanceCounter() < nextTick) {
             const std::size_t slots = 1 + rt.tasks.size();
-            if (idleSlots >= slots) break; // every current slot is waiting
+            if (idleSlots >= slots) {
+                // If all otherwise-runnable threads are only waiting for
+                // their sub-tick execution pacing deadlines, sleep until the
+                // earliest one rather than wasting the entire 60 Hz tick.
+                const Uint64 now=SDL_GetTicksNS();
+                Uint64 earliest=0;
+                auto consider=[&](lua_State* thread,const CpuSchedule& cpu){
+                    if(!thread||(rt.input_waiter==thread&&!rt.input_reply_ready))return;
+                    const auto deadline=cpu.pacing_deadline(now,rt.frame_index);
+                    if(deadline&&(!earliest||deadline<earliest))earliest=deadline;
+                };
+                consider(rt.script_thread,rt.script_cpu);
+                for(const auto& task:rt.tasks)if(!task.cancelled)consider(task.thread,task.cpu);
+                if(!earliest)break;
+                const auto pc=SDL_GetPerformanceCounter();
+                if(pc>=nextTick)break;
+                const Uint64 remainingNs=static_cast<Uint64>(double(nextTick-pc)*1e9/double(perfFreq));
+                if(earliest>now&&earliest-now>=remainingNs)break;
+                if(earliest>now)SDL_DelayPrecise(earliest-now);
+                idleSlots=0;
+                continue;
+            }
             schedulerCursor %= slots;
             const std::size_t slot = schedulerCursor;
             schedulerCursor = (slot + 1) % slots;
@@ -749,6 +779,7 @@ static void ShellLoop(Runtime& rt) {
         for(int depth=0;depth<8&&aliases.count(cmd);++depth){std::string rest;std::getline(first,rest);line=aliases.at(cmd)+rest;first=std::istringstream(line);first>>cmd;}
         if(cmd!="set"&&cmd!="alias"&&cmd!="make")line=ShellExpand(rt,line);
         std::istringstream iss(line);iss>>cmd;
+        if(TerminalModel::asciiLower(cmd)=="echo")cmd="echo";
         if (cmd == "quit" || cmd == "exit") {
             rt.running = false;
             break;
@@ -776,7 +807,7 @@ static void ShellLoop(Runtime& rt) {
         } else if (cmd == "echo") {
             std::string rest;
             std::getline(iss >> std::ws, rest);
-            std::cout << rest << "\n";
+            std::cout << TerminalModel::asciiLower(rest) << "\n";
 
         } else if (cmd == "list") {
             const std::string folder=ReadShellPathArgument(iss);auto path=ShellPath(rt,folder.empty()?".":folder);std::error_code ec;
@@ -914,6 +945,13 @@ static void ShellLoop(Runtime& rt) {
             std::string key,value;iss>>key;std::getline(iss>>std::ws,value);
             for(char& c:key)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             if(key.empty()){for(const auto& [k,v]:rt.shell_env)std::cout<<k<<"="<<v<<"\n";continue;}
+            if(key=="CPU_TIMING"){
+                if(rt.L){std::cout<<"stop the current program before changing CPU_TIMING\n";continue;}
+                if(cmd=="unset")value="calibrated";
+                if(value!="calibrated"&&value!="logical"){std::cout<<"usage: set CPU_TIMING calibrated|logical\n";continue;}
+                rt.calibrated_timing=value=="calibrated";rt.shell_env[key]=value;
+                std::cout<<"CPU_TIMING="<<value<<'\n';continue;
+            }
             if(cmd=="unset"){rt.shell_env.erase(key);if(key=="STATUS")rt.terminal.status.clear();if(key=="TEXTCOLOUR")value="0";else if(key=="TEXTBG")value="1";else if(key=="GRAPHICSBG")value="0";else {rt.terminal.changed();continue;}}
             if(key=="TEXTCOLOUR"||key=="TEXTBG"||key=="GRAPHICSBG") {
                 try {std::size_t used=0;int v=std::stoi(value,&used,0);
@@ -932,7 +970,7 @@ static void ShellLoop(Runtime& rt) {
             if (!(iss >> speed) || speed < kTurboMin || speed > kTurboMax) {
                 std::cout << "usage: turbo <1..600> (default 20)\n";
             } else {
-                rt.turbo = speed;
+                rt.select_turbo(speed);
                 std::cout << "turbo=" << speed;
                 if (rt.fullspeed_luau) std::cout << " (logical CPU limit disabled)";
                 std::cout << "\n";
@@ -1018,6 +1056,8 @@ static int RunApplication() {
     rt.fb_width = configuredResolution.width;
     rt.fb_height = configuredResolution.height;
     rt.fullspeed_luau = configuredResolution.fullspeed_luau;
+    rt.calibrated_timing = configuredResolution.calibrated_timing;
+    rt.shell_env["CPU_TIMING"]=rt.calibrated_timing?"calibrated":"logical";
     rt.unlimited_vram = configuredResolution.unlimited_vram;
     rt.base_vram_bytes = configuredResolution.vram_kb * 1024;
     for(const auto& [k,v]:configuredResolution.env)rt.shell_env[k]=v;

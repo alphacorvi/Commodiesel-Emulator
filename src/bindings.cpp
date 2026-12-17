@@ -304,7 +304,7 @@ int lua_load_source(lua_State* L) {
     const char* name = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "load";
     try {
         Luau::CompileOptions opts;
-        auto bytecode = Luau::compile(GetRuntime(L)->fullspeed_luau ? std::string(source, size) : InstrumentCommodieselCycles(std::string(source, size)), opts);
+        auto bytecode = Luau::compile(GetRuntime(L)->fullspeed_luau ? std::string(source, size) : InstrumentCommodieselCycles(std::string(source, size),GetRuntime(L)->timing_for_compile()), opts);
         if (luau_load(L, name, bytecode.data(), bytecode.size(), 0) == 0) return 1;
         lua_pushnil(L);
         lua_insert(L, -2);
@@ -344,7 +344,7 @@ int lua_require_fs(lua_State* L) {
     Luau::CompileOptions opts;
     std::string bytecode;
     try {
-        bytecode = Luau::compile(rt->fullspeed_luau ? code : InstrumentCommodieselCycles(code), opts);
+        bytecode = Luau::compile(rt->fullspeed_luau ? code : InstrumentCommodieselCycles(code,rt->timing_for_compile()), opts);
     } catch (const Luau::CompileError& error) {
         luaL_error(L, "%s", error.what());
     }
@@ -678,13 +678,15 @@ void HostInterrupt(lua_State* L, int gc) {
         luaL_error(L, "script stopped");
         return;
     }
-    if (cpu && cpu->pending_yield && lua_isyieldable(L)) {
-        if (cpu->exhausted(rt->effective_turbo())) {
+    if (cpu && (cpu->pending_yield||cpu->pace_pending()) && lua_isyieldable(L)) {
+        const bool paced=cpu->pace_pending()&&cpu->settle_pace(SDL_GetTicksNS());
+        if (cpu->pending_yield&&cpu->exhausted(rt->effective_turbo())) {
             cpu->consume_budget(rt->effective_turbo());
             lua_yield(L, 0);
             return;
         }
         cpu->pending_yield = false;
+        if(paced){cpu->host_yield();lua_yield(L,0);return;}
     }
     if ((++rt->interrupt_samples & kInterruptSampleMask) != 0) return;
     const auto now = SDL_GetTicksNS();
@@ -708,29 +710,35 @@ void HostInterrupt(lua_State* L, int gc) {
     }
 }
 
-// Exactly one checkpoint per executed loop or standalone do body entry.
-int lua_cd_cycle(lua_State* L) {
-    auto* rt = GetRuntime(L);
-    auto* cpu = CurrentCpu(rt, L);
-    if (!cpu || rt->fullspeed_luau) return 0;
-    const bool yieldable = lua_isyieldable(L) != 0;
-    const bool exhausted = cpu->charge(rt->effective_turbo(), !yieldable);
-    if (rt->stop_script_requested) {
-        if (yieldable) return lua_yield(L, 0);
-        luaL_error(L, "script stopped");
-        return 0;
+// Timing checkpoints use a static profile of the upcoming straight-line
+// operations. A loop checkpoint still charges exactly one logical entry.
+int CpuCheckpoint(lua_State* L,bool logical) {
+    auto* rt=GetRuntime(L);
+    auto* cpu=CurrentCpu(rt,L);
+    if(!cpu||rt->fullspeed_luau)return 0;
+    const bool yieldable=lua_isyieldable(L)!=0;
+    const bool exhausted=logical&&cpu->charge(rt->effective_turbo(),!yieldable);
+    if(rt->stop_script_requested){
+        if(yieldable)return lua_yield(L,0);
+        luaL_error(L,"script stopped");return 0;
     }
-    if (exhausted) {
-        if (!yieldable) {
-            cpu->pending_yield = true;
-            return 0;
-        }
+    bool paced=false;
+    if(rt->calibrated_timing){
+        const int id=lua_tointeger(L,1);
+        const bool pending=cpu->add_work(rt->timing_profiles.work(id));
+        if(pending&&yieldable)paced=cpu->settle_pace(SDL_GetTicksNS());
+    }
+    if(exhausted){
+        if(!yieldable){cpu->pending_yield=true;return 0;}
         cpu->consume_budget(rt->effective_turbo());
-        return lua_yield(L, 0);
+        return lua_yield(L,0);
     }
-    cpu->pending_yield = false;
+    if(paced){cpu->host_yield();return lua_yield(L,0);}
+    if(logical)cpu->pending_yield=false;
     return 0;
 }
+int lua_cd_cycle(lua_State* L){return CpuCheckpoint(L,true);}
+int lua_cd_pace(lua_State* L){return CpuCheckpoint(L,false);}
 
 int lua_os_getenv(lua_State* L) {
     auto* rt = GetRuntime(L);
@@ -764,7 +772,7 @@ int lua_os_turbo(lua_State* L) {
     auto* rt = GetRuntime(L);
     const int speed = luaL_checkinteger(L, 1);
     if (speed < kTurboMin || speed > kTurboMax) luaL_error(L, "turbo must be 1..600 (verified range)");
-    rt->turbo = speed; // preserve each thread's gross charge and wait credit
+    rt->select_turbo(speed); // preserve each thread's gross charge and wait credit
     return 0;
 }
 
@@ -2057,6 +2065,8 @@ void RegisterBindings(Runtime& rt) {
     // Luau control-flow semantics and only calls this at chargeable sites.
     lua_pushcfunction(L, lua_cd_cycle, "__cd_cycle");
     lua_setglobal(L, "__cd_cycle");
+    lua_pushcfunction(L, lua_cd_pace, "__cd_pace");
+    lua_setglobal(L, "__cd_pace");
 
     // Globals
     lua_pushcfunction(L, lua_stop, "stop");

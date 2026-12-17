@@ -11,7 +11,7 @@
 struct TerminalEditor {
     enum class Action { none, save, discard, saveQuit };
     static constexpr std::size_t maxBytes=20*1024*1024;
-    static constexpr int firstY=20, visibleRows=25;
+    static constexpr int firstY=20, visibleRows=(TerminalFont::height-firstY)*TerminalFont::unit/TerminalFont::lineStep;
     struct Row { std::size_t start,end; };
     std::string text,original,error;
     std::size_t cursor=0;

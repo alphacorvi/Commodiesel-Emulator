@@ -26,10 +26,10 @@ TerminalLayout terminalLayout(int w,int h,float density) {
 }
 void fillTexture(Runtime& rt,SDL_Texture* texture,std::uint32_t fg,std::uint32_t bg,bool blink,bool editor=true) {
     const auto pixels=TerminalPixels::raster(rt.terminal,fg,bg,blink,editor);
-    SDL_UpdateTexture(texture,nullptr,pixels.data(),W*static_cast<int>(sizeof(std::uint32_t)));
+    SDL_UpdateTexture(texture,nullptr,pixels.data(),textureW*static_cast<int>(sizeof(std::uint32_t)));
 }
 SDL_Texture* makeTexture(SDL_Renderer* renderer,bool overlay) {
-    auto* t=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,W,H);
+    auto* t=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,textureW,textureH);
     if(t) { SDL_SetTextureScaleMode(t,SDL_SCALEMODE_NEAREST); SDL_SetTextureBlendMode(t,overlay?SDL_BLENDMODE_BLEND:SDL_BLENDMODE_NONE); }
     return t;
 }
@@ -180,7 +180,7 @@ bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
         float x,y;if(!terminalPoint(d,e.button.x,e.button.y,x,y))return true;
         if(e.button.button==SDL_BUTTON_LEFT){
             if(x>=0&&x<W&&y>=0&&y<H){
-                if(y>=H-9){m.moveCursor(m.inputAt(x),(SDL_GetModState()&SDL_KMOD_SHIFT)!=0);d.inputDragging=true;}
+                if(y>=TerminalFont::promptY/TerminalFont::unit-1){m.moveCursor(m.inputAt(x),(SDL_GetModState()&SDL_KMOD_SHIFT)!=0);d.inputDragging=true;}
                 else if(auto pos=m.outputAt(x,y,true)){m.beginOutputSelection(*pos);d.inputDragging=false;}
                 else {m.clearOutputSelection();m.inputAnchor.reset();m.changed();}
                 if(m.outputDragging||d.inputDragging)SDL_CaptureMouse(true);
@@ -204,7 +204,12 @@ bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
         return true;
     }
     if(e.type==SDL_EVENT_TEXT_INPUT&&e.text.windowID==id){if(e.text.text)m.insert(e.text.text);return true;}
-    if(e.type==SDL_EVENT_MOUSE_WHEEL&&e.wheel.windowID==id){m.scrollBy(static_cast<int>(e.wheel.y*3));return true;}
+    if(e.type==SDL_EVENT_MOUSE_WHEEL&&e.wheel.windowID==id){
+        if((SDL_GetModState()&SDL_KMOD_SHIFT)!=0)m.scrollHorizontalBy(static_cast<int>(-e.wheel.y*24));
+        else if(e.wheel.x!=0)m.scrollHorizontalBy(static_cast<int>(e.wheel.x*24));
+        else m.scrollBy(static_cast<int>(e.wheel.y*3));
+        return true;
+    }
     if((e.type!=SDL_EVENT_KEY_DOWN&&e.type!=SDL_EVENT_KEY_UP)||e.key.windowID!=id)return false;
     if(e.type==SDL_EVENT_KEY_UP)return true;
     const bool ctrl=(e.key.mod&SDL_KMOD_CTRL)!=0, shift=(e.key.mod&SDL_KMOD_SHIFT)!=0;
@@ -217,6 +222,7 @@ bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
     }
     if(ctrl&&e.key.key=='v'){if(char* text=SDL_GetClipboardText()){m.pasteClipboard(text);SDL_free(text);}return true;}
     if(ctrl&&e.key.key=='a'){m.selectAll();return true;}
+    if(ctrl&&e.key.key=='w'){if(!e.key.repeat)m.toggleOutputWrap();return true;}
     if(ctrl&&e.key.key=='x'){auto [a,b]=m.inputSelection();if(a!=b){copy();m.eraseInputSelection();m.changed();}return true;}
     if(e.key.key==SDLK_ESCAPE){
         // A held Escape must not close the shell after stopping a script.
@@ -227,7 +233,7 @@ bool HandleTerminalEvent(Runtime& rt,const SDL_Event& e) {
         return true;
     }
     switch(e.key.key){
-    case SDLK_RETURN:case SDLK_KP_ENTER:m.submit();break;
+    case SDLK_RETURN:case SDLK_KP_ENTER:m.submit(!rt.input_waiter);break;
     case SDLK_BACKSPACE:m.backspace();break;case SDLK_DELETE:m.eraseNext();break;
     case SDLK_LEFT:m.left(shift);break;case SDLK_RIGHT:m.right(shift);break;
     case SDLK_HOME:m.moveCursor(0,shift);break;case SDLK_END:m.moveCursor(m.input.size(),shift);break;

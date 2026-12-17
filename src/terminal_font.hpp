@@ -7,11 +7,15 @@ namespace TerminalFont {
 inline constexpr int width=300, height=246, subpixel=128, unit=128;
 // Fixed 300x246 text raster. Only the graphics resolution is adjustable.
 // Integer text grid and spacing measured from the supplied Godot reference.
-inline constexpr int left=2*unit, right=2*unit, top=4*unit, lineStep=9*unit;
+inline constexpr int left=2*unit, right=2*unit, top=4*unit, lineStep=10*unit;
 inline constexpr int usable=width*subpixel-left-right;
+inline constexpr int glyphHeight=5, underlineRow=6, cellHeight=underlineRow+1;
+inline constexpr int promptY=(height-cellHeight-1)*unit;
+inline constexpr int outputRows=(promptY-top)/lineStep;
+inline constexpr bool isUpper(char c) { return c>='A'&&c<='Z'; }
 struct Glyph { int width; std::array<std::uint8_t,5> rows; };
 inline constexpr Glyph glyph(char c) {
-    if(c>='A'&&c<='Z')c=static_cast<char>(c-'A'+'a');
+    if(isUpper(c))c=static_cast<char>(c-'A'+'a');
     switch(c) {
     case ' ': return {4, {0, 0, 0, 0, 0}};
     case '!': return {1, {1, 1, 1, 0, 1}};

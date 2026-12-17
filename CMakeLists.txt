@@ -56,6 +56,8 @@ add_library(bindings STATIC
     src/terminal_editor.hpp
     src/file_metadata.hpp
     src/cpu_instrument.hpp
+    src/cpu_timing.hpp
+    src/cpu_scheduler.hpp
 )
 target_link_libraries(bindings
     PUBLIC SDL3::SDL3 Luau.VM
@@ -95,4 +97,26 @@ if(WIN32 AND TARGET SDL3::SDL3-shared)
             "$<TARGET_FILE_DIR:commodiesel>"
         VERBATIM
     )
+endif()
+
+option(COMMO_BUILD_TESTS "Build SDL-independent terminal and CPU timing probes" OFF)
+if(COMMO_BUILD_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(terminal_regression tests/terminal_regression.cpp)
+    target_include_directories(terminal_regression PRIVATE src)
+    add_executable(timing_probe tests/timing_probe.cpp src/cpu_instrument.cpp)
+    target_include_directories(timing_probe PRIVATE src)
+    target_link_libraries(timing_probe PRIVATE Luau.VM Luau.Compiler Luau.Ast Threads::Threads)
+    foreach(target terminal_regression timing_probe)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${target} PRIVATE -UNDEBUG)
+        endif()
+    endforeach()
+    add_test(NAME terminal_regression COMMAND terminal_regression)
+    add_test(NAME timing_profiles COMMAND timing_probe)
+    add_test(NAME timing_semantics_calibrated COMMAND timing_probe "${CMAKE_CURRENT_SOURCE_DIR}/tests/timing_semantics.lua" calibrated)
+    add_test(NAME timing_semantics_logical COMMAND timing_probe "${CMAKE_CURRENT_SOURCE_DIR}/tests/timing_semantics.lua" logical)
 endif()

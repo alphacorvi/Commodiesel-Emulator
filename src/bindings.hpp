@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "cpu_scheduler.hpp"
+#include "cpu_timing.hpp"
 #include "terminal.hpp"
 #include "lua.h"
 #include "lualib.h"
@@ -132,6 +133,10 @@ struct Runtime {
     std::size_t extra_vram_bytes{0};
     bool unlimited_vram{false};
     bool fullspeed_luau{false}; // no logical CPU limit; host preemption still enabled
+    bool calibrated_timing{true};
+    CpuTiming::Profiles timing_profiles;
+    CpuTiming::Profiles* timing_for_compile(){return calibrated_timing?&timing_profiles:nullptr;}
+    void select_turbo(int speed){turbo=speed;timing_profiles.setTurbo(speed);}
     int turbo{kTurboDefault}; // selected value
     int effective_turbo() const { return turbo; }
     unsigned interrupt_samples{0};
